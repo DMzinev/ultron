@@ -1,18 +1,19 @@
 //! Parallel file discovery and scanner with .gitignore and skip list support.
 
+use ignore::WalkBuilder;
 use rayon::prelude::*;
 use std::path::{Path, PathBuf};
-use walkdir::WalkDir;
 
 use ultron_core::{Language, PosixPath};
 
-/// Skip patterns for vendor, cache, and build directories.
+/// Skip patterns for internal harness, VCS, vendor, cache, and build directories.
 const DEFAULT_IGNORED_DIRS: &[&str] = &[
-    "node_modules",
-    "target",
+    ".ultron",
     ".git",
-    "venv",
+    "target",
+    "node_modules",
     ".venv",
+    "venv",
     "env",
     "dist",
     "build",
@@ -33,19 +34,25 @@ const DEFAULT_IGNORED_DIRS: &[&str] = &[
 pub fn scan_supported_files(root: &Path) -> Vec<(PosixPath, Language)> {
     let root_buf = root.to_path_buf();
 
-    let raw_paths: Vec<PathBuf> = WalkDir::new(root)
-        .into_iter()
+    let raw_paths: Vec<PathBuf> = WalkBuilder::new(root)
+        .hidden(false)
+        .git_ignore(true)
+        .git_global(false)
+        .require_git(false)
         .filter_entry(|entry| {
-            let file_name = entry.file_name().to_string_lossy();
-            if entry.file_type().is_dir() {
-                !DEFAULT_IGNORED_DIRS.contains(&file_name.as_ref())
-            } else {
-                true
+            if entry.depth() == 0 {
+                return true;
             }
+            if entry.file_type().is_some_and(|ft| ft.is_dir()) {
+                let name = entry.file_name().to_string_lossy();
+                return !DEFAULT_IGNORED_DIRS.contains(&name.as_ref());
+            }
+            true
         })
+        .build()
         .filter_map(|res| res.ok())
-        .filter(|entry| entry.file_type().is_file())
-        .map(|entry| entry.path().to_path_buf())
+        .filter(|entry| entry.file_type().is_some_and(|ft| ft.is_file()))
+        .map(|entry| entry.into_path())
         .collect();
 
     raw_paths

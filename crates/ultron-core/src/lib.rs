@@ -13,8 +13,9 @@ pub use graph::{
 };
 pub use ids::{NodeId, PosixPath, RunId, SymbolId};
 pub use models::{
-    ComplexityMetrics, DependencyEdge, EdgeKind, FileCategory, FileRecord, Language, Parameter,
-    RiskLevel, RiskProfile, Signature, SymbolKind, SymbolRecord,
+    ComplexityMetrics, DependencyEdge, EdgeKind, ExecutionMode, FileCategory, FileRecord,
+    GateVerdict, Language, Parameter, PlanStep, RiskLevel, RiskProfile, Signature, StepStatus,
+    StructuralRule, SymbolKind, SymbolRecord, TelemetryEvent, VisionDoc,
 };
 pub use scoring::{calculate_health_score, evaluate_file_risk};
 

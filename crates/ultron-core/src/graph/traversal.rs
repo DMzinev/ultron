@@ -34,11 +34,63 @@ pub fn topological_order(graph: &SystemGraph) -> Option<Vec<PosixPath>> {
 
 /// Check if adding an edge from source to target would create a circular dependency.
 pub fn would_create_cycle(graph: &SystemGraph, source: &PosixPath, target: &PosixPath) -> bool {
-    let mut cloned = graph.clone();
-    cloned.add_edge(crate::models::DependencyEdge::new(
-        source.clone(),
-        target.clone(),
-        crate::models::EdgeKind::Imports,
-    ));
-    !detect_cycles(&cloned).is_empty()
+    if source == target {
+        return true;
+    }
+    match (
+        graph.node_indices.get(target),
+        graph.node_indices.get(source),
+    ) {
+        (Some(&target_idx), Some(&source_idx)) => {
+            petgraph::algo::has_path_connecting(&graph.graph, target_idx, source_idx, None)
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{DependencyEdge, EdgeKind};
+
+    #[test]
+    fn test_would_create_cycle_ignores_unrelated_existing_cycle() {
+        let mut graph = SystemGraph::new();
+        // Pre-existing unrelated cycle: x -> y -> x
+        graph.add_edge(DependencyEdge::new(
+            PosixPath::new("x.rs"),
+            PosixPath::new("y.rs"),
+            EdgeKind::Imports,
+        ));
+        graph.add_edge(DependencyEdge::new(
+            PosixPath::new("y.rs"),
+            PosixPath::new("x.rs"),
+            EdgeKind::Imports,
+        ));
+        // Unrelated acyclic edge: a -> b
+        assert!(!would_create_cycle(
+            &graph,
+            &PosixPath::new("a.rs"),
+            &PosixPath::new("b.rs")
+        ));
+
+        // Actual cycle: add a -> b, then test b -> a
+        graph.add_edge(DependencyEdge::new(
+            PosixPath::new("a.rs"),
+            PosixPath::new("b.rs"),
+            EdgeKind::Imports,
+        ));
+        assert!(would_create_cycle(
+            &graph,
+            &PosixPath::new("b.rs"),
+            &PosixPath::new("a.rs")
+        ));
+
+        // Self-loop
+        assert!(would_create_cycle(
+            &graph,
+            &PosixPath::new("c.rs"),
+            &PosixPath::new("c.rs")
+        ));
+    }
 }

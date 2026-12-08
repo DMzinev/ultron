@@ -84,9 +84,21 @@ impl CrossFileResolver {
             }
         }
 
-        // Add newly resolved canonical edges
+        // Add newly resolved canonical edges (deduplicating identical (source, target, kind))
         for edge in resolved_edges {
-            graph.add_edge(edge);
+            let already_exists = match (
+                graph.node_indices.get(&edge.source),
+                graph.node_indices.get(&edge.target),
+            ) {
+                (Some(&src), Some(&tgt)) => graph
+                    .graph
+                    .edges_connecting(src, tgt)
+                    .any(|e| e.weight().kind == edge.kind),
+                _ => false,
+            };
+            if !already_exists {
+                graph.add_edge(edge);
+            }
         }
     }
 }

@@ -7,8 +7,12 @@ pub mod resolver;
 pub mod scanner;
 pub mod symbol_table;
 
+use petgraph::visit::EdgeRef;
+use std::path::Path;
+use tree_sitter::Node;
 use ultron_core::{
-    DependencyEdge, EdgeKind, FileRecord, Language, PosixPath, SymbolKind, SymbolRecord,
+    DependencyEdge, EdgeKind, FileRecord, Language, Parameter, PosixPath, Signature, SymbolKind,
+    SymbolRecord, SystemGraph,
 };
 
 pub use error::{ParserError, Result};
@@ -24,6 +28,748 @@ pub struct ExtractedFile {
     pub record: FileRecord,
     pub symbols: Vec<SymbolRecord>,
     pub edges: Vec<DependencyEdge>,
+}
+
+/// Incrementally refresh changed (or deleted) files in an existing `SystemGraph` without
+/// duplicating symbols or edges, then re-run cross-file resolution.
+pub fn refresh_graph_files(
+    root: &Path,
+    graph: &mut SystemGraph,
+    changed: &[PosixPath],
+) -> Result<usize> {
+    let mut processed = 0usize;
+
+    for path in changed {
+        let abs_path = root.join(path.to_path_buf());
+        graph.symbols.remove(path);
+
+        if abs_path.is_file() {
+            // Clear outgoing edges while keeping the node index so incoming edges stay intact.
+            if let Some(&idx) = graph.node_indices.get(path) {
+                let outgoing: Vec<_> = graph
+                    .graph
+                    .edges_directed(idx, petgraph::Direction::Outgoing)
+                    .map(|e| e.id())
+                    .collect();
+                for edge_id in outgoing {
+                    graph.graph.remove_edge(edge_id);
+                }
+            }
+
+            let lang = path
+                .extension()
+                .map(Language::from_extension)
+                .unwrap_or(Language::Unknown);
+            if lang == Language::Unknown {
+                continue;
+            }
+
+            let content = std::fs::read_to_string(&abs_path)?;
+            let extracted = parse_source(path, &content, lang)?;
+            graph.add_file(extracted.record);
+            graph.add_symbols(path.clone(), extracted.symbols);
+            for edge in extracted.edges {
+                graph.add_edge(edge);
+            }
+            processed += 1;
+        } else {
+            let had_file = graph.files.remove(path).is_some();
+            if let Some(idx) = graph.node_indices.remove(path) {
+                graph.graph.remove_node(idx);
+                // DiGraph::remove_node swap-removes the last node into `idx`.
+                if let Some(swapped_path) = graph.graph.node_weight(idx).cloned() {
+                    graph.node_indices.insert(swapped_path, idx);
+                }
+                processed += 1;
+            } else if had_file {
+                processed += 1;
+            }
+        }
+    }
+
+    if processed > 0 {
+        CrossFileResolver::resolve_graph(graph);
+    }
+
+    Ok(processed)
+}
+
+fn node_text<'a>(node: Node<'a>, source: &'a [u8]) -> Option<&'a str> {
+    node.utf8_text(source).ok()
+}
+
+fn field_text(node: Node<'_>, field: &str, source: &[u8]) -> Option<String> {
+    node.child_by_field_name(field)
+        .and_then(|n| node_text(n, source))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn has_child_kind(node: Node<'_>, kind: &str) -> bool {
+    let mut cursor = node.walk();
+    let found = node.children(&mut cursor).any(|c| c.kind() == kind);
+    found
+}
+
+fn build_fn_symbol(
+    path: &PosixPath,
+    node: Node<'_>,
+    name: String,
+    kind: SymbolKind,
+    qualified_name: Option<String>,
+    signature: Signature,
+    source: &[u8],
+) -> SymbolRecord {
+    let start = node.start_position().row as u32 + 1;
+    let end = node.end_position().row as u32 + 1;
+    let is_exported = signature.is_public;
+    let mut sym = SymbolRecord::new(path.clone(), name, kind, start, end);
+    sym.cyclomatic_complexity = calculate_node_complexity(&node, source);
+    sym.is_exported = is_exported;
+    sym.signature = Some(signature);
+    if let Some(qname) = qualified_name {
+        sym = sym.with_qualified_name(qname);
+    }
+    sym
+}
+
+fn build_type_symbol(
+    path: &PosixPath,
+    node: Node<'_>,
+    name: String,
+    kind: SymbolKind,
+    is_exported: bool,
+) -> SymbolRecord {
+    let mut sym = SymbolRecord::new(
+        path.clone(),
+        name,
+        kind,
+        node.start_position().row as u32 + 1,
+        node.end_position().row as u32 + 1,
+    );
+    sym.is_exported = is_exported;
+    sym
+}
+
+// --- Rust AST extraction ---
+
+fn extract_rust_parameters(fn_node: Node<'_>, source: &[u8]) -> Vec<Parameter> {
+    let Some(params_node) = fn_node.child_by_field_name("parameters") else {
+        return Vec::new();
+    };
+    let mut params = Vec::new();
+    let mut cursor = params_node.walk();
+    for child in params_node.children(&mut cursor) {
+        match child.kind() {
+            "self_parameter" => {
+                if let Some(raw) = node_text(child, source) {
+                    params.push(Parameter {
+                        name: raw.trim().to_string(),
+                        type_annotation: None,
+                        default_value: None,
+                        is_variadic: false,
+                    });
+                }
+            }
+            "parameter" => {
+                let name = field_text(child, "pattern", source).unwrap_or_default();
+                if !name.is_empty() {
+                    params.push(Parameter {
+                        name,
+                        type_annotation: field_text(child, "type", source),
+                        default_value: None,
+                        is_variadic: false,
+                    });
+                }
+            }
+            "variadic_parameter" => {
+                let name = field_text(child, "pattern", source).unwrap_or_else(|| "...".into());
+                params.push(Parameter {
+                    name,
+                    type_annotation: field_text(child, "type", source),
+                    default_value: None,
+                    is_variadic: true,
+                });
+            }
+            _ => {}
+        }
+    }
+    params
+}
+
+fn is_rust_async(fn_node: Node<'_>, source: &[u8]) -> bool {
+    let mut cursor = fn_node.walk();
+    let found = fn_node.children(&mut cursor).any(|c| {
+        c.kind() == "async"
+            || (c.kind() == "function_modifiers"
+                && node_text(c, source)
+                    .is_some_and(|t| t.split_whitespace().any(|tok| tok == "async")))
+    });
+    found
+}
+
+fn extract_rust_function(
+    path: &PosixPath,
+    node: Node<'_>,
+    kind: SymbolKind,
+    qualified_name: Option<String>,
+    source: &[u8],
+) -> Option<SymbolRecord> {
+    let name = field_text(node, "name", source)?;
+    let is_public = has_child_kind(node, "visibility_modifier");
+    let is_async = is_rust_async(node, source);
+    let parameters = extract_rust_parameters(node, source);
+    let return_type = field_text(node, "return_type", source)
+        .map(|s| s.trim_start_matches("->").trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let sig = Signature {
+        name: name.clone(),
+        parameters,
+        return_type,
+        is_async,
+        is_public,
+    };
+    Some(build_fn_symbol(
+        path,
+        node,
+        name,
+        kind,
+        qualified_name,
+        sig,
+        source,
+    ))
+}
+
+fn extract_rust_block(
+    path: &PosixPath,
+    container: Node<'_>,
+    source: &[u8],
+    symbols: &mut Vec<SymbolRecord>,
+    edges: &mut Vec<DependencyEdge>,
+) {
+    let mut cursor = container.walk();
+    for child in container.children(&mut cursor) {
+        match child.kind() {
+            "function_item" => {
+                if let Some(sym) =
+                    extract_rust_function(path, child, SymbolKind::Function, None, source)
+                {
+                    symbols.push(sym);
+                }
+            }
+            "struct_item" | "trait_item" | "enum_item" => {
+                if let Some(name) = field_text(child, "name", source) {
+                    let kind = match child.kind() {
+                        "trait_item" => SymbolKind::Trait,
+                        "enum_item" => SymbolKind::Enum,
+                        _ => SymbolKind::Struct,
+                    };
+                    let is_pub = has_child_kind(child, "visibility_modifier");
+                    symbols.push(build_type_symbol(path, child, name, kind, is_pub));
+                }
+            }
+            "impl_item" => {
+                let impl_type = field_text(child, "type", source)
+                    .map(|t| t.split('<').next().unwrap_or(&t).trim().to_string());
+                if let Some(body) = child.child_by_field_name("body") {
+                    let mut body_cursor = body.walk();
+                    for member in body.children(&mut body_cursor) {
+                        if member.kind() == "function_item" {
+                            let qname = impl_type.as_deref().and_then(|ty| {
+                                field_text(member, "name", source).map(|n| format!("{ty}.{n}"))
+                            });
+                            if let Some(sym) = extract_rust_function(
+                                path,
+                                member,
+                                SymbolKind::Method,
+                                qname,
+                                source,
+                            ) {
+                                symbols.push(sym);
+                            }
+                        }
+                    }
+                }
+            }
+            "mod_item" => {
+                if let Some(body) = child.child_by_field_name("body") {
+                    extract_rust_block(path, body, source, symbols, edges);
+                }
+            }
+            "use_declaration" => {
+                if let Some(text) = node_text(child, source) {
+                    let mod_hint = text
+                        .replace("use ", "")
+                        .replace("crate::", "")
+                        .replace(';', "")
+                        .replace("::", "/")
+                        + ".rs";
+                    edges.push(DependencyEdge::new(
+                        path.clone(),
+                        PosixPath::new(mod_hint),
+                        EdgeKind::Imports,
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// --- Python AST extraction ---
+
+fn extract_python_param_name_and_variadic(node: Node<'_>, source: &[u8]) -> (String, bool) {
+    match node.kind() {
+        "list_splat_pattern" | "dictionary_splat_pattern" => {
+            let mut cursor = node.walk();
+            let inner = node
+                .children(&mut cursor)
+                .find(|c| c.kind() == "identifier")
+                .and_then(|c| node_text(c, source))
+                .map(|s| s.trim().to_string())
+                .unwrap_or_else(|| node_text(node, source).unwrap_or("").trim().to_string());
+            (inner, true)
+        }
+        _ => (
+            node_text(node, source)
+                .unwrap_or("")
+                .trim()
+                .trim_start_matches('*')
+                .to_string(),
+            false,
+        ),
+    }
+}
+
+fn extract_python_parameters(fn_node: Node<'_>, source: &[u8]) -> Vec<Parameter> {
+    let Some(params_node) = fn_node.child_by_field_name("parameters") else {
+        return Vec::new();
+    };
+    let mut params = Vec::new();
+    let mut cursor = params_node.walk();
+    for child in params_node.children(&mut cursor) {
+        match child.kind() {
+            "identifier" => {
+                if let Some(name) = node_text(child, source) {
+                    params.push(Parameter {
+                        name: name.trim().to_string(),
+                        type_annotation: None,
+                        default_value: None,
+                        is_variadic: false,
+                    });
+                }
+            }
+            "list_splat_pattern" | "dictionary_splat_pattern" => {
+                let (name, is_variadic) = extract_python_param_name_and_variadic(child, source);
+                if !name.is_empty() {
+                    params.push(Parameter {
+                        name,
+                        type_annotation: None,
+                        default_value: None,
+                        is_variadic,
+                    });
+                }
+            }
+            "default_parameter" => {
+                if let Some(name) = field_text(child, "name", source) {
+                    params.push(Parameter {
+                        name,
+                        type_annotation: None,
+                        default_value: field_text(child, "value", source),
+                        is_variadic: false,
+                    });
+                }
+            }
+            "typed_parameter" => {
+                let mut pcursor = child.walk();
+                let mut name = String::new();
+                let mut is_variadic = false;
+                for sub in child.children(&mut pcursor) {
+                    match sub.kind() {
+                        "identifier" | "list_splat_pattern" | "dictionary_splat_pattern" => {
+                            let (n, v) = extract_python_param_name_and_variadic(sub, source);
+                            name = n;
+                            is_variadic = v;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                let type_annotation = field_text(child, "type", source);
+                if !name.is_empty() {
+                    params.push(Parameter {
+                        name,
+                        type_annotation,
+                        default_value: None,
+                        is_variadic,
+                    });
+                }
+            }
+            "typed_default_parameter" => {
+                if let Some(name) = field_text(child, "name", source) {
+                    params.push(Parameter {
+                        name,
+                        type_annotation: field_text(child, "type", source),
+                        default_value: field_text(child, "value", source),
+                        is_variadic: false,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    params
+}
+
+fn extract_python_function(
+    path: &PosixPath,
+    node: Node<'_>,
+    kind: SymbolKind,
+    qualified_name: Option<String>,
+    source: &[u8],
+) -> Option<SymbolRecord> {
+    let name = field_text(node, "name", source)?;
+    let is_async = has_child_kind(node, "async");
+    let is_public = !name.starts_with('_');
+    let parameters = extract_python_parameters(node, source);
+    let return_type = field_text(node, "return_type", source)
+        .map(|s| s.trim_start_matches("->").trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let sig = Signature {
+        name: name.clone(),
+        parameters,
+        return_type,
+        is_async,
+        is_public,
+    };
+    Some(build_fn_symbol(
+        path,
+        node,
+        name,
+        kind,
+        qualified_name,
+        sig,
+        source,
+    ))
+}
+
+fn unwrap_python_decorated(node: Node<'_>) -> Node<'_> {
+    if node.kind() == "decorated_definition" {
+        node.child_by_field_name("definition").unwrap_or(node)
+    } else {
+        node
+    }
+}
+
+fn extract_python_node(
+    path: &PosixPath,
+    raw_node: Node<'_>,
+    source: &[u8],
+    symbols: &mut Vec<SymbolRecord>,
+    edges: &mut Vec<DependencyEdge>,
+) {
+    let node = unwrap_python_decorated(raw_node);
+    match node.kind() {
+        "function_definition" => {
+            if let Some(sym) =
+                extract_python_function(path, node, SymbolKind::Function, None, source)
+            {
+                symbols.push(sym);
+            }
+        }
+        "class_definition" => {
+            if let Some(class_name) = field_text(node, "name", source) {
+                let is_pub = !class_name.starts_with('_');
+                symbols.push(build_type_symbol(
+                    path,
+                    node,
+                    class_name.clone(),
+                    SymbolKind::Class,
+                    is_pub,
+                ));
+                if let Some(body) = node.child_by_field_name("body") {
+                    let mut bcursor = body.walk();
+                    for member_raw in body.children(&mut bcursor) {
+                        let member = unwrap_python_decorated(member_raw);
+                        if member.kind() == "function_definition" {
+                            let qname = field_text(member, "name", source)
+                                .map(|m| format!("{class_name}.{m}"));
+                            if let Some(sym) = extract_python_function(
+                                path,
+                                member,
+                                SymbolKind::Method,
+                                qname,
+                                source,
+                            ) {
+                                symbols.push(sym);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        "import_statement" | "import_from_statement" => {
+            if let Some(text) = node_text(node, source) {
+                let target_hint = text
+                    .replace("from ", "")
+                    .replace("import ", "")
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .replace('.', "/")
+                    + ".py";
+                edges.push(DependencyEdge::new(
+                    path.clone(),
+                    PosixPath::new(target_hint),
+                    EdgeKind::Imports,
+                ));
+            }
+        }
+        _ => {}
+    }
+}
+
+// --- TypeScript / JavaScript AST extraction ---
+
+fn clean_ts_type(raw: Option<String>) -> Option<String> {
+    raw.map(|s| s.trim_start_matches(':').trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn extract_ts_parameters(fn_node: Node<'_>, source: &[u8]) -> Vec<Parameter> {
+    let Some(params_node) = fn_node.child_by_field_name("parameters") else {
+        return Vec::new();
+    };
+    let mut params = Vec::new();
+    let mut cursor = params_node.walk();
+    for child in params_node.children(&mut cursor) {
+        match child.kind() {
+            "required_parameter" | "optional_parameter" => {
+                let pattern = child.child_by_field_name("pattern");
+                let is_variadic = pattern.is_some_and(|p| p.kind() == "rest_pattern");
+                let name = pattern
+                    .and_then(|p| node_text(p, source))
+                    .map(|s| s.trim().trim_start_matches("...").to_string())
+                    .unwrap_or_default();
+                let default_value = field_text(child, "value", source).or_else(|| {
+                    if child.kind() == "optional_parameter" {
+                        Some("undefined".to_string())
+                    } else {
+                        None
+                    }
+                });
+                if !name.is_empty() {
+                    params.push(Parameter {
+                        name,
+                        type_annotation: clean_ts_type(field_text(child, "type", source)),
+                        default_value,
+                        is_variadic,
+                    });
+                }
+            }
+            "identifier" => {
+                if let Some(name) = node_text(child, source) {
+                    params.push(Parameter {
+                        name: name.trim().to_string(),
+                        type_annotation: None,
+                        default_value: None,
+                        is_variadic: false,
+                    });
+                }
+            }
+            "assignment_pattern" => {
+                if let Some(name) = field_text(child, "left", source) {
+                    params.push(Parameter {
+                        name,
+                        type_annotation: None,
+                        default_value: field_text(child, "right", source),
+                        is_variadic: false,
+                    });
+                }
+            }
+            "rest_pattern" => {
+                let name = node_text(child, source)
+                    .unwrap_or("")
+                    .trim()
+                    .trim_start_matches("...")
+                    .to_string();
+                if !name.is_empty() {
+                    params.push(Parameter {
+                        name,
+                        type_annotation: None,
+                        default_value: None,
+                        is_variadic: true,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    params
+}
+
+fn is_ts_private(node: Node<'_>, source: &[u8]) -> bool {
+    let mut cursor = node.walk();
+    let found = node.children(&mut cursor).any(|c| {
+        c.kind() == "accessibility_modifier"
+            && node_text(c, source).is_some_and(|t| {
+                let trimmed = t.trim();
+                trimmed == "private" || trimmed == "protected"
+            })
+    });
+    found
+}
+
+fn extract_ts_function(
+    path: &PosixPath,
+    node: Node<'_>,
+    name: String,
+    kind: SymbolKind,
+    qualified_name: Option<String>,
+    is_public: bool,
+    source: &[u8],
+) -> SymbolRecord {
+    let is_async = has_child_kind(node, "async");
+    let parameters = extract_ts_parameters(node, source);
+    let return_type = clean_ts_type(field_text(node, "return_type", source));
+    let sig = Signature {
+        name: name.clone(),
+        parameters,
+        return_type,
+        is_async,
+        is_public,
+    };
+    build_fn_symbol(path, node, name, kind, qualified_name, sig, source)
+}
+
+fn extract_ts_node(
+    path: &PosixPath,
+    node: Node<'_>,
+    exported: bool,
+    source: &[u8],
+    symbols: &mut Vec<SymbolRecord>,
+    edges: &mut Vec<DependencyEdge>,
+) {
+    match node.kind() {
+        "export_statement" => {
+            if let Some(decl) = node.child_by_field_name("declaration") {
+                extract_ts_node(path, decl, true, source, symbols, edges);
+            } else {
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    if matches!(
+                        child.kind(),
+                        "function_declaration"
+                            | "class_declaration"
+                            | "lexical_declaration"
+                            | "interface_declaration"
+                            | "type_alias_declaration"
+                            | "enum_declaration"
+                    ) {
+                        extract_ts_node(path, child, true, source, symbols, edges);
+                    }
+                }
+            }
+        }
+        "function_declaration" => {
+            if let Some(name) = field_text(node, "name", source) {
+                symbols.push(extract_ts_function(
+                    path,
+                    node,
+                    name,
+                    SymbolKind::Function,
+                    None,
+                    exported,
+                    source,
+                ));
+            }
+        }
+        "lexical_declaration" | "variable_declaration" => {
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                if child.kind() == "variable_declarator" {
+                    if let (Some(name), Some(val)) = (
+                        field_text(child, "name", source),
+                        child.child_by_field_name("value"),
+                    ) {
+                        if matches!(
+                            val.kind(),
+                            "arrow_function" | "function_expression" | "function"
+                        ) {
+                            symbols.push(extract_ts_function(
+                                path,
+                                val,
+                                name,
+                                SymbolKind::Function,
+                                None,
+                                exported,
+                                source,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        "class_declaration" => {
+            if let Some(class_name) = field_text(node, "name", source) {
+                symbols.push(build_type_symbol(
+                    path,
+                    node,
+                    class_name.clone(),
+                    SymbolKind::Class,
+                    exported,
+                ));
+                if let Some(body) = node.child_by_field_name("body") {
+                    let mut bcursor = body.walk();
+                    for member in body.children(&mut bcursor) {
+                        if member.kind() == "method_definition" {
+                            if let Some(method_name) = field_text(member, "name", source) {
+                                let is_pub = !is_ts_private(member, source) && exported;
+                                let mut sym = extract_ts_function(
+                                    path,
+                                    member,
+                                    method_name.clone(),
+                                    SymbolKind::Method,
+                                    Some(format!("{class_name}.{method_name}")),
+                                    !is_ts_private(member, source),
+                                    source,
+                                );
+                                sym.is_exported = is_pub;
+                                symbols.push(sym);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        "interface_declaration" | "type_alias_declaration" | "enum_declaration" => {
+            if let Some(name) = field_text(node, "name", source) {
+                let kind = match node.kind() {
+                    "interface_declaration" => SymbolKind::Interface,
+                    "enum_declaration" => SymbolKind::Enum,
+                    _ => SymbolKind::TypeAlias,
+                };
+                symbols.push(build_type_symbol(path, node, name, kind, exported));
+            }
+        }
+        "import_statement" => {
+            if let Some(text) = node_text(node, source) {
+                if let Some(from_idx) = text.find("from") {
+                    let raw_target = text[from_idx + 4..]
+                        .trim()
+                        .trim_matches(&['\'', '"', ';', ' '][..]);
+                    edges.push(DependencyEdge::new(
+                        path.clone(),
+                        PosixPath::new(raw_target),
+                        EdgeKind::Imports,
+                    ));
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Recursively extract the function or method identifier name from a C/C++ declarator AST node.
@@ -84,224 +830,69 @@ pub fn parse_source(path: &PosixPath, content: &str, language: Language) -> Resu
     let mut symbols = Vec::new();
     let mut edges = Vec::new();
 
-    // Traverse root children
+    if language == Language::Rust {
+        extract_rust_block(path, root, source_bytes, &mut symbols, &mut edges);
+        return Ok(ExtractedFile {
+            record: file_record,
+            symbols,
+            edges,
+        });
+    }
+
     let mut cursor = root.walk();
     for child in root.children(&mut cursor) {
         match language {
             Language::Python => {
-                match child.kind() {
-                    "function_definition" => {
-                        if let Some(name_node) = child.child_by_field_name("name") {
-                            if let Ok(name) = name_node.utf8_text(source_bytes) {
-                                let start = child.start_position().row as u32 + 1;
-                                let end = child.end_position().row as u32 + 1;
-                                let complexity = calculate_node_complexity(&child, source_bytes);
-                                let mut sym = SymbolRecord::new(
-                                    path.clone(),
-                                    name.to_string(),
-                                    SymbolKind::Function,
-                                    start,
-                                    end,
-                                );
-                                sym.cyclomatic_complexity = complexity;
-                                symbols.push(sym);
-                            }
-                        }
-                    }
-                    "class_definition" => {
-                        if let Some(name_node) = child.child_by_field_name("name") {
-                            if let Ok(name) = name_node.utf8_text(source_bytes) {
-                                let start = child.start_position().row as u32 + 1;
-                                let end = child.end_position().row as u32 + 1;
-                                symbols.push(SymbolRecord::new(
-                                    path.clone(),
-                                    name.to_string(),
-                                    SymbolKind::Class,
-                                    start,
-                                    end,
-                                ));
-                            }
-                        }
-                    }
-                    "import_statement" | "import_from_statement" => {
-                        if let Ok(text) = child.utf8_text(source_bytes) {
-                            // Simple heuristic target extraction
-                            let target_hint = text
-                                .replace("from ", "")
-                                .replace("import ", "")
-                                .split_whitespace()
-                                .next()
-                                .unwrap_or("")
-                                .replace('.', "/")
-                                + ".py";
-                            edges.push(DependencyEdge::new(
-                                path.clone(),
-                                PosixPath::new(target_hint),
-                                EdgeKind::Imports,
-                            ));
-                        }
-                    }
-                    _ => {}
-                }
+                extract_python_node(path, child, source_bytes, &mut symbols, &mut edges);
             }
-            Language::Rust => match child.kind() {
-                "function_item" => {
-                    if let Some(name_node) = child.child_by_field_name("name") {
-                        if let Ok(name) = name_node.utf8_text(source_bytes) {
-                            let start = child.start_position().row as u32 + 1;
-                            let end = child.end_position().row as u32 + 1;
-                            let complexity = calculate_node_complexity(&child, source_bytes);
-                            let mut sym = SymbolRecord::new(
-                                path.clone(),
-                                name.to_string(),
-                                SymbolKind::Function,
-                                start,
-                                end,
-                            );
-                            sym.cyclomatic_complexity = complexity;
-                            symbols.push(sym);
-                        }
-                    }
-                }
-                "struct_item" => {
-                    if let Some(name_node) = child.child_by_field_name("name") {
-                        if let Ok(name) = name_node.utf8_text(source_bytes) {
-                            symbols.push(SymbolRecord::new(
-                                path.clone(),
-                                name.to_string(),
-                                SymbolKind::Struct,
-                                child.start_position().row as u32 + 1,
-                                child.end_position().row as u32 + 1,
-                            ));
-                        }
-                    }
-                }
-                "use_declaration" => {
-                    if let Ok(text) = child.utf8_text(source_bytes) {
-                        let mod_hint = text
-                            .replace("use ", "")
-                            .replace("crate::", "")
-                            .replace(';', "")
-                            .replace("::", "/")
-                            + ".rs";
-                        edges.push(DependencyEdge::new(
-                            path.clone(),
-                            PosixPath::new(mod_hint),
-                            EdgeKind::Imports,
-                        ));
-                    }
-                }
-                _ => {}
-            },
-            Language::JavaScript | Language::TypeScript => match child.kind() {
-                "function_declaration" | "method_definition" => {
-                    if let Some(name_node) = child.child_by_field_name("name") {
-                        if let Ok(name) = name_node.utf8_text(source_bytes) {
-                            let start = child.start_position().row as u32 + 1;
-                            let end = child.end_position().row as u32 + 1;
-                            symbols.push(SymbolRecord::new(
-                                path.clone(),
-                                name.to_string(),
-                                SymbolKind::Function,
-                                start,
-                                end,
-                            ));
-                        }
-                    }
-                }
-                "class_declaration" => {
-                    if let Some(name_node) = child.child_by_field_name("name") {
-                        if let Ok(name) = name_node.utf8_text(source_bytes) {
-                            symbols.push(SymbolRecord::new(
-                                path.clone(),
-                                name.to_string(),
-                                SymbolKind::Class,
-                                child.start_position().row as u32 + 1,
-                                child.end_position().row as u32 + 1,
-                            ));
-                        }
-                    }
-                }
-                "import_statement" => {
-                    if let Ok(text) = child.utf8_text(source_bytes) {
-                        if let Some(from_idx) = text.find("from") {
-                            let raw_target = text[from_idx + 4..]
-                                .trim()
-                                .trim_matches(&['\'', '"', ';', ' '][..]);
-                            edges.push(DependencyEdge::new(
-                                path.clone(),
-                                PosixPath::new(raw_target),
-                                EdgeKind::Imports,
-                            ));
-                        }
-                    }
-                }
-                _ => {}
-            },
+            Language::JavaScript | Language::TypeScript => {
+                extract_ts_node(path, child, false, source_bytes, &mut symbols, &mut edges);
+            }
             Language::Go => match child.kind() {
                 "function_declaration" => {
-                    if let Some(name_node) = child.child_by_field_name("name") {
-                        if let Ok(name) = name_node.utf8_text(source_bytes) {
-                            let start = child.start_position().row as u32 + 1;
-                            let end = child.end_position().row as u32 + 1;
-                            let complexity = calculate_node_complexity(&child, source_bytes);
-                            let mut sym = SymbolRecord::new(
-                                path.clone(),
-                                name.to_string(),
-                                SymbolKind::Function,
-                                start,
-                                end,
-                            );
-                            sym.cyclomatic_complexity = complexity;
-                            symbols.push(sym);
-                        }
+                    if let Some(name) = field_text(child, "name", source_bytes) {
+                        let start = child.start_position().row as u32 + 1;
+                        let end = child.end_position().row as u32 + 1;
+                        let complexity = calculate_node_complexity(&child, source_bytes);
+                        let mut sym =
+                            SymbolRecord::new(path.clone(), name, SymbolKind::Function, start, end);
+                        sym.cyclomatic_complexity = complexity;
+                        symbols.push(sym);
                     }
                 }
                 "method_declaration" => {
-                    if let Some(name_node) = child.child_by_field_name("name") {
-                        if let Ok(name) = name_node.utf8_text(source_bytes) {
-                            let start = child.start_position().row as u32 + 1;
-                            let end = child.end_position().row as u32 + 1;
-                            let complexity = calculate_node_complexity(&child, source_bytes);
-                            let mut sym = SymbolRecord::new(
-                                path.clone(),
-                                name.to_string(),
-                                SymbolKind::Method,
-                                start,
-                                end,
-                            );
-                            sym.cyclomatic_complexity = complexity;
-                            symbols.push(sym);
-                        }
+                    if let Some(name) = field_text(child, "name", source_bytes) {
+                        let start = child.start_position().row as u32 + 1;
+                        let end = child.end_position().row as u32 + 1;
+                        let complexity = calculate_node_complexity(&child, source_bytes);
+                        let mut sym =
+                            SymbolRecord::new(path.clone(), name, SymbolKind::Method, start, end);
+                        sym.cyclomatic_complexity = complexity;
+                        symbols.push(sym);
                     }
                 }
                 "type_declaration" => {
                     let mut type_cursor = child.walk();
                     for type_child in child.children(&mut type_cursor) {
                         if type_child.kind() == "type_spec" {
-                            if let Some(name_node) = type_child.child_by_field_name("name") {
-                                if let Ok(name) = name_node.utf8_text(source_bytes) {
-                                    let start = type_child.start_position().row as u32 + 1;
-                                    let end = type_child.end_position().row as u32 + 1;
-                                    let kind = if let Some(type_body) =
-                                        type_child.child_by_field_name("type")
-                                    {
-                                        if type_body.kind() == "interface_type" {
-                                            SymbolKind::Interface
-                                        } else {
-                                            SymbolKind::Struct
-                                        }
-                                    } else {
-                                        SymbolKind::Struct
-                                    };
-                                    symbols.push(SymbolRecord::new(
-                                        path.clone(),
-                                        name.to_string(),
-                                        kind,
-                                        start,
-                                        end,
-                                    ));
-                                }
+                            if let Some(name) = field_text(type_child, "name", source_bytes) {
+                                let start = type_child.start_position().row as u32 + 1;
+                                let end = type_child.end_position().row as u32 + 1;
+                                let kind = if type_child
+                                    .child_by_field_name("type")
+                                    .is_some_and(|b| b.kind() == "interface_type")
+                                {
+                                    SymbolKind::Interface
+                                } else {
+                                    SymbolKind::Struct
+                                };
+                                symbols.push(SymbolRecord::new(
+                                    path.clone(),
+                                    name,
+                                    kind,
+                                    start,
+                                    end,
+                                ));
                             }
                         }
                     }
@@ -309,8 +900,7 @@ pub fn parse_source(path: &PosixPath, content: &str, language: Language) -> Resu
                 "import_declaration" => {
                     let mut imp_cursor = child.walk();
                     for imp_child in child.children(&mut imp_cursor) {
-                        let text_res = imp_child.utf8_text(source_bytes);
-                        if let Ok(raw) = text_res {
+                        if let Some(raw) = node_text(imp_child, source_bytes) {
                             for line in raw.lines() {
                                 let trimmed = line.trim().trim_matches(&['"', '\t', ' '][..]);
                                 if !trimmed.is_empty()
@@ -332,11 +922,9 @@ pub fn parse_source(path: &PosixPath, content: &str, language: Language) -> Resu
             },
             Language::C | Language::Cpp => match child.kind() {
                 "function_definition" => {
-                    let name_opt = if let Some(decl) = child.child_by_field_name("declarator") {
-                        extract_c_cpp_declarator_name(&decl, source_bytes)
-                    } else {
-                        None
-                    };
+                    let name_opt = child
+                        .child_by_field_name("declarator")
+                        .and_then(|decl| extract_c_cpp_declarator_name(&decl, source_bytes));
                     if let Some(name) = name_opt {
                         let start = child.start_position().row as u32 + 1;
                         let end = child.end_position().row as u32 + 1;
@@ -353,53 +941,40 @@ pub fn parse_source(path: &PosixPath, content: &str, language: Language) -> Resu
                     }
                 }
                 "struct_specifier" | "class_specifier" => {
-                    if let Some(name_node) = child.child_by_field_name("name") {
-                        if let Ok(name) = name_node.utf8_text(source_bytes) {
-                            let start = child.start_position().row as u32 + 1;
-                            let end = child.end_position().row as u32 + 1;
-                            let kind = if child.kind() == "class_specifier" {
-                                SymbolKind::Class
-                            } else {
-                                SymbolKind::Struct
-                            };
-                            symbols.push(SymbolRecord::new(
-                                path.clone(),
-                                name.to_string(),
-                                kind,
-                                start,
-                                end,
-                            ));
-                        }
+                    if let Some(name) = field_text(child, "name", source_bytes) {
+                        let start = child.start_position().row as u32 + 1;
+                        let end = child.end_position().row as u32 + 1;
+                        let kind = if child.kind() == "class_specifier" {
+                            SymbolKind::Class
+                        } else {
+                            SymbolKind::Struct
+                        };
+                        symbols.push(SymbolRecord::new(path.clone(), name, kind, start, end));
                     }
                 }
                 "preproc_include" => {
-                    if let Some(path_node) = child.child_by_field_name("path") {
-                        if let Ok(raw) = path_node.utf8_text(source_bytes) {
-                            let clean = raw.trim_matches(&['<', '>', '"'][..]);
-                            edges.push(DependencyEdge::new(
-                                path.clone(),
-                                PosixPath::new(clean),
-                                EdgeKind::Imports,
-                            ));
-                        }
+                    if let Some(raw) = field_text(child, "path", source_bytes) {
+                        let clean = raw.trim_matches(&['<', '>', '"'][..]);
+                        edges.push(DependencyEdge::new(
+                            path.clone(),
+                            PosixPath::new(clean),
+                            EdgeKind::Imports,
+                        ));
                     }
                 }
                 _ => {}
             },
             Language::Java => match child.kind() {
                 "class_declaration" => {
-                    let mut class_name = String::new();
-                    if let Some(name_node) = child.child_by_field_name("name") {
-                        if let Ok(name) = name_node.utf8_text(source_bytes) {
-                            class_name = name.to_string();
-                            symbols.push(SymbolRecord::new(
-                                path.clone(),
-                                name.to_string(),
-                                SymbolKind::Class,
-                                child.start_position().row as u32 + 1,
-                                child.end_position().row as u32 + 1,
-                            ));
-                        }
+                    let class_name = field_text(child, "name", source_bytes).unwrap_or_default();
+                    if !class_name.is_empty() {
+                        symbols.push(SymbolRecord::new(
+                            path.clone(),
+                            class_name.clone(),
+                            SymbolKind::Class,
+                            child.start_position().row as u32 + 1,
+                            child.end_position().row as u32 + 1,
+                        ));
                     }
                     if let Some(body) = child.child_by_field_name("body") {
                         let mut body_cursor = body.walk();
@@ -407,108 +982,92 @@ pub fn parse_source(path: &PosixPath, content: &str, language: Language) -> Resu
                             if member.kind() == "method_declaration"
                                 || member.kind() == "constructor_declaration"
                             {
-                                if let Some(name_node) = member.child_by_field_name("name") {
-                                    if let Ok(name) = name_node.utf8_text(source_bytes) {
-                                        let start = member.start_position().row as u32 + 1;
-                                        let end = member.end_position().row as u32 + 1;
-                                        let complexity =
-                                            calculate_node_complexity(&member, source_bytes);
-                                        let mut sym = SymbolRecord::new(
-                                            path.clone(),
-                                            name.to_string(),
-                                            SymbolKind::Method,
-                                            start,
-                                            end,
-                                        );
-                                        if !class_name.is_empty() {
-                                            sym = sym.with_qualified_name(format!(
-                                                "{}.{}",
-                                                class_name, name
-                                            ));
-                                        }
-                                        sym.cyclomatic_complexity = complexity;
-                                        symbols.push(sym);
+                                if let Some(name) = field_text(member, "name", source_bytes) {
+                                    let start = member.start_position().row as u32 + 1;
+                                    let end = member.end_position().row as u32 + 1;
+                                    let complexity =
+                                        calculate_node_complexity(&member, source_bytes);
+                                    let mut sym = SymbolRecord::new(
+                                        path.clone(),
+                                        name.clone(),
+                                        SymbolKind::Method,
+                                        start,
+                                        end,
+                                    );
+                                    if !class_name.is_empty() {
+                                        sym = sym.with_qualified_name(format!(
+                                            "{}.{}",
+                                            class_name, name
+                                        ));
                                     }
+                                    sym.cyclomatic_complexity = complexity;
+                                    symbols.push(sym);
                                 }
                             }
                         }
                     }
                 }
                 "interface_declaration" => {
-                    let mut iface_name = String::new();
-                    if let Some(name_node) = child.child_by_field_name("name") {
-                        if let Ok(name) = name_node.utf8_text(source_bytes) {
-                            iface_name = name.to_string();
-                            symbols.push(SymbolRecord::new(
-                                path.clone(),
-                                name.to_string(),
-                                SymbolKind::Interface,
-                                child.start_position().row as u32 + 1,
-                                child.end_position().row as u32 + 1,
-                            ));
-                        }
+                    let iface_name = field_text(child, "name", source_bytes).unwrap_or_default();
+                    if !iface_name.is_empty() {
+                        symbols.push(SymbolRecord::new(
+                            path.clone(),
+                            iface_name.clone(),
+                            SymbolKind::Interface,
+                            child.start_position().row as u32 + 1,
+                            child.end_position().row as u32 + 1,
+                        ));
                     }
                     if let Some(body) = child.child_by_field_name("body") {
                         let mut body_cursor = body.walk();
                         for member in body.children(&mut body_cursor) {
                             if member.kind() == "method_declaration" {
-                                if let Some(name_node) = member.child_by_field_name("name") {
-                                    if let Ok(name) = name_node.utf8_text(source_bytes) {
-                                        let start = member.start_position().row as u32 + 1;
-                                        let end = member.end_position().row as u32 + 1;
-                                        let mut sym = SymbolRecord::new(
-                                            path.clone(),
-                                            name.to_string(),
-                                            SymbolKind::Method,
-                                            start,
-                                            end,
-                                        );
-                                        if !iface_name.is_empty() {
-                                            sym = sym.with_qualified_name(format!(
-                                                "{}.{}",
-                                                iface_name, name
-                                            ));
-                                        }
-                                        symbols.push(sym);
+                                if let Some(name) = field_text(member, "name", source_bytes) {
+                                    let start = member.start_position().row as u32 + 1;
+                                    let end = member.end_position().row as u32 + 1;
+                                    let mut sym = SymbolRecord::new(
+                                        path.clone(),
+                                        name.clone(),
+                                        SymbolKind::Method,
+                                        start,
+                                        end,
+                                    );
+                                    if !iface_name.is_empty() {
+                                        sym = sym.with_qualified_name(format!(
+                                            "{}.{}",
+                                            iface_name, name
+                                        ));
                                     }
+                                    symbols.push(sym);
                                 }
                             }
                         }
                     }
                 }
                 "enum_declaration" => {
-                    if let Some(name_node) = child.child_by_field_name("name") {
-                        if let Ok(name) = name_node.utf8_text(source_bytes) {
-                            symbols.push(SymbolRecord::new(
-                                path.clone(),
-                                name.to_string(),
-                                SymbolKind::Enum,
-                                child.start_position().row as u32 + 1,
-                                child.end_position().row as u32 + 1,
-                            ));
-                        }
+                    if let Some(name) = field_text(child, "name", source_bytes) {
+                        symbols.push(SymbolRecord::new(
+                            path.clone(),
+                            name,
+                            SymbolKind::Enum,
+                            child.start_position().row as u32 + 1,
+                            child.end_position().row as u32 + 1,
+                        ));
                     }
                 }
                 "method_declaration" | "constructor_declaration" => {
-                    if let Some(name_node) = child.child_by_field_name("name") {
-                        if let Ok(name) = name_node.utf8_text(source_bytes) {
-                            let start = child.start_position().row as u32 + 1;
-                            let end = child.end_position().row as u32 + 1;
-                            let complexity = calculate_node_complexity(&child, source_bytes);
-                            let mut sym = SymbolRecord::new(
-                                path.clone(),
-                                name.to_string(),
-                                SymbolKind::Method,
-                                start,
-                                end,
-                            );
-                            sym.cyclomatic_complexity = complexity;
-                            symbols.push(sym);
-                        }
+                    if let Some(name) = field_text(child, "name", source_bytes) {
+                        let start = child.start_position().row as u32 + 1;
+                        let end = child.end_position().row as u32 + 1;
+                        let complexity = calculate_node_complexity(&child, source_bytes);
+                        let mut sym =
+                            SymbolRecord::new(path.clone(), name, SymbolKind::Method, start, end);
+                        sym.cyclomatic_complexity = complexity;
+                        symbols.push(sym);
                     }
                 }
                 "import_declaration" => {
-                    if let Ok(text) = child.utf8_text(source_bytes) {
+                    if let Some(text) = node_text(child, source_bytes) {
                         let clean = text
                             .replace("import ", "")
                             .replace(';', "")
@@ -668,7 +1227,7 @@ class PointTracker:
         self.points = []
 "#;
         let res = parse_source(&PosixPath::new("geom/calc.py"), code, Language::Python).unwrap();
-        assert_eq!(res.symbols.len(), 2); // compute_distance, PointTracker
+        assert_eq!(res.symbols.len(), 3); // compute_distance, PointTracker, PointTracker.__init__
         assert_eq!(res.symbols[0].name, "compute_distance");
         assert!(res.symbols[0].cyclomatic_complexity >= 3);
         assert!(!res.edges.is_empty());
