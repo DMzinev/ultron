@@ -130,6 +130,13 @@ pub fn execute_runner(req: &RunnerRequest, cfg: &HarnessConfig) -> Result<Runner
         });
     }
 
+    if req.runner == "api" {
+        return Err(HarnessError::RunnerFailed(
+            "Runner 'api' must be invoked via execute_api_runner (async pre-write diff-gated runner)"
+                .to_string(),
+        ));
+    }
+
     let profile = cfg.runners.get(&req.runner);
     if profile.is_none() && !BUILTIN_CLI_RUNNERS.contains(&req.runner.as_str()) {
         return Err(HarnessError::RunnerFailed(format!(

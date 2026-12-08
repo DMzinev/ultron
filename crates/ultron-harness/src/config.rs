@@ -25,6 +25,16 @@ pub struct RunnerProfile {
     pub allow_auto_edit: bool,
 }
 
+/// Optional `[api]` configuration section for the OpenAI-compatible HTTP API runner.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ApiSectionConfig {
+    pub api_base: Option<String>,
+    pub api_key: Option<String>,
+    pub model: Option<String>,
+    pub max_retries: Option<usize>,
+}
+
 /// Repository-level harness configuration loaded from `.ultron/config.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -37,6 +47,8 @@ pub struct HarnessConfig {
     pub timeout_secs: u64,
     #[serde(default)]
     pub runners: HashMap<String, RunnerProfile>,
+    #[serde(default)]
+    pub api: Option<ApiSectionConfig>,
 }
 
 impl Default for HarnessConfig {
@@ -46,6 +58,7 @@ impl Default for HarnessConfig {
             strict_heuristics: false,
             timeout_secs: default_timeout_secs(),
             runners: HashMap::new(),
+            api: None,
         }
     }
 }

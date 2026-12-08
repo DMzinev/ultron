@@ -1,7 +1,10 @@
 use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
 
 use ultron_core::{ExecutionMode, StepStatus};
 use ultron_mcp::repo_id_for_root;
@@ -344,4 +347,91 @@ fn test_cli_staged_gate_blocks_out_of_scope_commit_and_abort_recovers_stuck_step
     let recovered = store.get_step("step-1").unwrap().unwrap();
     assert_eq!(recovered.status, StepStatus::Approved);
     assert_eq!(recovered.runner_pid, None);
+}
+
+#[test]
+fn test_cli_run_api_runner_end_to_end() {
+    let temp = TempRepo::new("api-runner-e2e");
+    let repo = temp.path();
+    init_rust_git_repo(repo);
+
+    assert!(ultron(repo, &["init"]).status.success());
+    assert!(ultron(repo, &["vision", "lock"]).status.success());
+    assert!(ultron(
+        repo,
+        &[
+            "plan",
+            "add",
+            "--title",
+            "Update hello",
+            "--intent",
+            "return 2 from hello()",
+            "--allow",
+            "src/lib.rs",
+            "--verify",
+            "cargo check",
+        ]
+    )
+    .status
+    .success());
+    assert!(ultron(repo, &["plan", "approve", "step-1"])
+        .status
+        .success());
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 8192];
+        let _ = stream.read(&mut buf);
+
+        let diff = "```diff\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,3 +1,3 @@\n pub fn hello() -> i32 {\n-    1\n+    2\n }\n```";
+        let json_body = serde_json::json!({
+            "id": "chatcmpl-cli-e2e",
+            "object": "chat.completion",
+            "choices": [{
+                "index": 0,
+                "message": { "role": "assistant", "content": diff },
+                "finish_reason": "stop"
+            }]
+        })
+        .to_string();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            json_body.len(),
+            json_body
+        );
+        stream.write_all(resp.as_bytes()).unwrap();
+    });
+
+    let config_toml = format!(
+        "[api]\napi_base = \"http://{addr}/v1\"\napi_key = \"cli-e2e-key\"\nmodel = \"mock-gpt\"\nmax_retries = 1\n"
+    );
+    fs::write(repo.join(".ultron/config.toml"), config_toml).unwrap();
+
+    let run_out = ultron(repo, &["run", "step-1", "--runner", "api"]);
+    server.join().unwrap();
+    assert!(
+        run_out.status.success(),
+        "ultron run --runner api failed:\n{}",
+        combined_output(&run_out)
+    );
+
+    let store = SqliteStore::open(repo.join(".ultron/harness.db")).unwrap();
+    let step = store.get_step("step-1").unwrap().unwrap();
+    assert_eq!(step.status, StepStatus::Gated);
+    assert!(step.last_gate.as_ref().is_some_and(|g| g.passed));
+
+    let approve_out = ultron(repo, &["approve", "step-1"]);
+    assert!(
+        approve_out.status.success(),
+        "ultron approve step-1 failed:\n{}",
+        combined_output(&approve_out)
+    );
+    let merged = fs::read_to_string(repo.join("src/lib.rs")).unwrap();
+    assert!(
+        merged.contains("2"),
+        "expected updated hello() in src/lib.rs:\n{merged}"
+    );
 }

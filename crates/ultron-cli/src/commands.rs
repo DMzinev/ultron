@@ -593,14 +593,18 @@ pub fn handle_run(
         return Ok(());
     }
 
-    let profile = cfg.runners.get(&runner);
-    if profile.is_none() && !BUILTIN_CLI_RUNNERS.contains(&runner.as_str()) {
-        bail!("Unknown runner '{runner}'");
-    }
-    if !(auto_edit || profile.is_some_and(|p| p.allow_auto_edit)) {
-        bail!(
-            "Runner '{runner}' requires explicit --auto-edit opt-in (or allow_auto_edit = true in .ultron/config.toml)."
-        );
+    if runner == "api" {
+        ultron_harness::ApiRunnerConfig::from_env_and_config(&cfg)?;
+    } else {
+        let profile = cfg.runners.get(&runner);
+        if profile.is_none() && !BUILTIN_CLI_RUNNERS.contains(&runner.as_str()) {
+            bail!("Unknown runner '{runner}'");
+        }
+        if !(auto_edit || profile.is_some_and(|p| p.allow_auto_edit)) {
+            bail!(
+                "Runner '{runner}' requires explicit --auto-edit opt-in (or allow_auto_edit = true in .ultron/config.toml)."
+            );
+        }
     }
 
     let mut wt_mgr = WorktreeManager::new(root.to_path_buf());
@@ -615,19 +619,31 @@ pub fn handle_run(
         None,
     )?;
 
-    let outcome = ultron_harness::execute_runner(
-        &RunnerRequest {
-            runner: runner.clone(),
-            allow_auto_edit_flag: auto_edit,
-            packet: packet.clone(),
-            worktree_path: wt.path.clone(),
-            timeout_secs: cfg.timeout_secs,
-        },
-        &cfg,
-    )?;
+    let run_req = RunnerRequest {
+        runner: runner.clone(),
+        allow_auto_edit_flag: auto_edit,
+        packet: packet.clone(),
+        worktree_path: wt.path.clone(),
+        timeout_secs: cfg.timeout_secs,
+    };
 
-    if !outcome.stdout_tail.is_empty() {
-        println!("{}", outcome.stdout_tail);
+    if runner == "api" {
+        let rt = tokio::runtime::Runtime::new()
+            .context("failed to initialize tokio runtime for API runner")?;
+        let api_res = rt.block_on(ultron_harness::execute_api_runner(
+            &run_req, &cfg, &graph, &vision, &step,
+        ))?;
+        println!(
+            "API runner ({}) applied {} file(s) after {} attempt(s).",
+            api_res.model,
+            api_res.applied_files.len(),
+            api_res.attempts
+        );
+    } else {
+        let outcome = ultron_harness::execute_runner(&run_req, &cfg)?;
+        if !outcome.stdout_tail.is_empty() {
+            println!("{}", outcome.stdout_tail);
+        }
     }
 
     let diff_text = WorktreeManager::capture_worktree_diff(&wt.path)?;

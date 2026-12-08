@@ -62,12 +62,12 @@ enum Commands {
         budget: Option<usize>,
     },
 
-    /// Execute a step via offline packet renderer or opt-in external CLI runner
+    /// Execute a step via offline packet renderer, pre-write gated API runner, or opt-in external CLI runner
     Run {
         /// Approved step ID (e.g. step-1)
         step_id: String,
 
-        /// Runner name (packet, claude, codex, aider, gemini, or custom profile)
+        /// Runner name (packet, api, claude, codex, aider, gemini, or custom profile)
         #[arg(long)]
         runner: Option<String>,
 

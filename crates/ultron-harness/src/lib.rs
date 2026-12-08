@@ -1,5 +1,6 @@
 //! Ultron Harness: Diff parsing, worktree management, surgical context, guardrail gates, hooks, and runners.
 
+pub mod api_runner;
 pub mod config;
 pub mod context;
 pub mod diff;
@@ -10,7 +11,11 @@ pub mod renderers;
 pub mod runner;
 pub mod worktree;
 
-pub use config::{HarnessConfig, RunnerProfile};
+pub use api_runner::{
+    execute_api_runner, execute_api_runner_with_config, strip_diff_fences, ApiRunResult,
+    ApiRunnerConfig,
+};
+pub use config::{ApiSectionConfig, HarnessConfig, RunnerProfile};
 pub use context::{compile_surgical_context, detect_verify_command, SurgicalPacket};
 pub use diff::{
     apply_patch_in_memory, extract_file_patch, is_file_deleted_in_diff, parse_unified_diff,
