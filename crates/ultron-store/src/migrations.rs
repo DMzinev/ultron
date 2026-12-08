@@ -1,7 +1,8 @@
-//! Topological migration runner with embedded DDL schemas.
+//! Idempotent v1-v4 SQLite DDL migrations.
+
+use rusqlite::{params, Connection};
 
 use crate::error::Result;
-use rusqlite::Connection;
 
 pub const SCHEMA_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -45,7 +46,7 @@ CREATE TABLE IF NOT EXISTS symbol_records (
     line_end INTEGER NOT NULL,
     complexity INTEGER NOT NULL DEFAULT 1,
     signature_json TEXT,
-    PRIMARY KEY(run_id, file_path, name),
+    PRIMARY KEY(run_id, file_path, name, line_start),
     FOREIGN KEY(run_id) REFERENCES analysis_runs(id) ON DELETE CASCADE
 );
 
@@ -59,16 +60,6 @@ CREATE TABLE IF NOT EXISTS dependency_edges (
     FOREIGN KEY(run_id) REFERENCES analysis_runs(id) ON DELETE CASCADE
 );
 
-CREATE TABLE IF NOT EXISTS mission_envelopes (
-    id TEXT PRIMARY KEY,
-    mission_hash TEXT NOT NULL UNIQUE,
-    target_file TEXT NOT NULL,
-    intent TEXT NOT NULL,
-    envelope_json TEXT NOT NULL,
-    status TEXT NOT NULL,
-    created_at TEXT NOT NULL
-);
-
 CREATE INDEX IF NOT EXISTS idx_files_path ON file_records(path);
 CREATE INDEX IF NOT EXISTS idx_symbols_file ON symbol_records(file_path);
 CREATE INDEX IF NOT EXISTS idx_edges_src ON dependency_edges(source_path);
@@ -76,98 +67,80 @@ CREATE INDEX IF NOT EXISTS idx_edges_tgt ON dependency_edges(target_path);
 "#;
 
 pub const SCHEMA_V2: &str = r#"
-CREATE TABLE IF NOT EXISTS lore_entities (
+CREATE TABLE IF NOT EXISTS visions (
+    repo_id TEXT PRIMARY KEY,
+    summary TEXT NOT NULL,
+    goals_json TEXT NOT NULL,
+    non_goals_json TEXT NOT NULL,
+    decisions_json TEXT NOT NULL,
+    rules_json TEXT NOT NULL,
+    locked INTEGER NOT NULL DEFAULT 0,
+    content_hash TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+"#;
+
+pub const SCHEMA_V3: &str = r#"
+CREATE TABLE IF NOT EXISTS steps (
     id TEXT PRIMARY KEY,
-    repository_id TEXT NOT NULL,
-    category TEXT NOT NULL,
-    name TEXT NOT NULL,
-    canonical_definition TEXT NOT NULL,
-    traits_json TEXT NOT NULL DEFAULT '{}',
-    tags TEXT NOT NULL DEFAULT '',
-    version INTEGER NOT NULL DEFAULT 1,
+    repo_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    intent TEXT NOT NULL,
+    allowed_files_json TEXT NOT NULL,
+    forbidden_files_json TEXT NOT NULL,
+    acceptance_criteria_json TEXT NOT NULL,
+    verify_cmd TEXT,
+    token_budget INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    execution_mode TEXT NOT NULL,
+    worktree_branch TEXT,
+    worktree_path TEXT,
+    runner_pid INTEGER,
+    started_at TEXT,
+    last_gate_json TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS lore_invariants (
-    id TEXT PRIMARY KEY,
-    entity_id TEXT NOT NULL,
-    rule_type TEXT NOT NULL,
-    severity TEXT NOT NULL,
-    expression TEXT NOT NULL,
-    rationale TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    FOREIGN KEY(entity_id) REFERENCES lore_entities(id) ON DELETE CASCADE
+CREATE UNIQUE INDEX IF NOT EXISTS idx_steps_single_active
+    ON steps(repo_id)
+    WHERE status IN ('running', 'gated');
+
+CREATE INDEX IF NOT EXISTS idx_steps_repo_seq
+    ON steps(repo_id, seq);
+"#;
+
+pub const SCHEMA_V4: &str = r#"
+CREATE TABLE IF NOT EXISTS telemetry_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo_id TEXT NOT NULL,
+    step_id TEXT,
+    actor TEXT NOT NULL,
+    packet_tokens INTEGER NOT NULL,
+    neighborhood_baseline_tokens INTEGER NOT NULL,
+    gate_passed INTEGER NOT NULL,
+    blocked_count INTEGER NOT NULL,
+    created_at TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS lore_relations (
-    source_entity_id TEXT NOT NULL,
-    target_entity_id TEXT NOT NULL,
-    relation_kind TEXT NOT NULL,
-    weight REAL NOT NULL DEFAULT 1.0,
-    PRIMARY KEY(source_entity_id, target_entity_id, relation_kind),
-    FOREIGN KEY(source_entity_id) REFERENCES lore_entities(id) ON DELETE CASCADE,
-    FOREIGN KEY(target_entity_id) REFERENCES lore_entities(id) ON DELETE CASCADE
-);
-
-CREATE TABLE IF NOT EXISTS lore_invariant_audit (
-    id TEXT PRIMARY KEY,
-    run_id TEXT NOT NULL,
-    invariant_id TEXT NOT NULL,
-    target_file TEXT NOT NULL,
-    status TEXT NOT NULL,
-    observed_value TEXT,
-    detected_at TEXT NOT NULL,
-    FOREIGN KEY(invariant_id) REFERENCES lore_invariants(id) ON DELETE CASCADE
-);
-
-CREATE INDEX IF NOT EXISTS idx_lore_entities_repo ON lore_entities(repository_id);
-CREATE INDEX IF NOT EXISTS idx_lore_invariants_entity ON lore_invariants(entity_id);
-CREATE INDEX IF NOT EXISTS idx_lore_relations_src ON lore_relations(source_entity_id);
-CREATE INDEX IF NOT EXISTS idx_lore_relations_tgt ON lore_relations(target_entity_id);
-CREATE INDEX IF NOT EXISTS idx_lore_audit_run ON lore_invariant_audit(run_id);
-CREATE INDEX IF NOT EXISTS idx_lore_audit_inv ON lore_invariant_audit(invariant_id);
+CREATE INDEX IF NOT EXISTS idx_telemetry_repo
+    ON telemetry_events(repo_id, created_at);
 "#;
 
 pub fn run_migrations(conn: &mut Connection) -> Result<()> {
-    // Migration 001: Schema V1
-    conn.execute_batch(SCHEMA_V1)?;
-
-    let mut stmt = conn.prepare("SELECT COUNT(*) FROM schema_migrations WHERE version = 1")?;
-    let count: i64 = stmt.query_row([], |row| row.get(0))?;
-
-    if count == 0 {
-        let now = chrono::Utc::now().to_rfc3339();
+    let now = chrono::Utc::now().to_rfc3339();
+    for (version, ddl) in [
+        (1_i64, SCHEMA_V1),
+        (2_i64, SCHEMA_V2),
+        (3_i64, SCHEMA_V3),
+        (4_i64, SCHEMA_V4),
+    ] {
+        conn.execute_batch(ddl)?;
         conn.execute(
-            "INSERT INTO schema_migrations (version, applied_at) VALUES (1, ?1)",
-            [&now],
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+            params![version, now],
         )?;
     }
-
-    // Migration 006: Schema V2
-    conn.execute_batch(SCHEMA_V2)?;
-
-    let mut stmt2 = conn.prepare("SELECT COUNT(*) FROM schema_migrations WHERE version = 2")?;
-    let count2: i64 = stmt2.query_row([], |row| row.get(0))?;
-
-    if count2 == 0 {
-        let now = chrono::Utc::now().to_rfc3339();
-        conn.execute(
-            "INSERT INTO schema_migrations (version, applied_at) VALUES (2, ?1)",
-            [&now],
-        )?;
-    }
-
-    let mut stmt6 = conn.prepare("SELECT COUNT(*) FROM schema_migrations WHERE version = 6")?;
-    let count6: i64 = stmt6.query_row([], |row| row.get(0))?;
-
-    if count6 == 0 {
-        let now = chrono::Utc::now().to_rfc3339();
-        conn.execute(
-            "INSERT INTO schema_migrations (version, applied_at) VALUES (6, ?1)",
-            [&now],
-        )?;
-    }
-
     Ok(())
 }
