@@ -1,0 +1,15 @@
+[package]
+name = "ultron-harness"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Anti-drift coding harness: worktrees, diffs, surgical context, and guardrail gate"
+
+[dependencies]
+ultron-core = { path = "../ultron-core" }
+serde = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
