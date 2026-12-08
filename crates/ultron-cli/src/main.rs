@@ -7,7 +7,7 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use ultron_core::{detect_cycles, scan_anti_patterns, GraphQuery, PosixPath, SystemGraph};
-use ultron_mcp::{McpInstaller, ToolRegistry};
+use ultron_mcp::{McpInstaller, McpServerState};
 use ultron_parser::{parse_source, scan_supported_files, CrossFileResolver};
 
 #[derive(Parser)]
@@ -275,9 +275,7 @@ async fn handle_mcp_command(
         return Ok(());
     }
 
-    // Build knowledge graph for MCP tool execution
-    let graph = build_graph(root)?;
-    let tools = ToolRegistry::new();
+    let mut state = McpServerState::new(root.to_path_buf());
 
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -289,7 +287,7 @@ async fn handle_mcp_command(
             continue;
         }
 
-        if let Some(response) = ultron_mcp::handle_json_rpc(&line, &tools, &graph) {
+        if let Some(response) = ultron_mcp::handle_json_rpc_request(&line, &mut state) {
             writeln!(stdout_lock, "{}", response)?;
             stdout_lock.flush()?;
         }

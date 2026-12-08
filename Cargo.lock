@@ -1176,13 +1176,17 @@ name = "ultron-mcp"
 version = "2.0.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
  "tokio",
+ "toml",
  "tracing",
  "ultron-core",
  "ultron-harness",
+ "ultron-parser",
  "ultron-store",
 ]
 

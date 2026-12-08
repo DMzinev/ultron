@@ -526,6 +526,7 @@ fn test_gate_heuristics_warn_by_default_and_block_under_strict() {
             strict_heuristics: false,
             run_verify_cmd: false,
             verify_timeout_secs: 30,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -550,6 +551,7 @@ fn test_gate_heuristics_warn_by_default_and_block_under_strict() {
             strict_heuristics: true,
             run_verify_cmd: false,
             verify_timeout_secs: 30,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -615,6 +617,7 @@ fn test_gate_runs_verify_cmd_when_enabled_and_flags_phantom_internal_import() {
             strict_heuristics: false,
             run_verify_cmd: true,
             verify_timeout_secs: 15,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -640,6 +643,7 @@ fn test_gate_runs_verify_cmd_when_enabled_and_flags_phantom_internal_import() {
             strict_heuristics: false,
             run_verify_cmd: true,
             verify_timeout_secs: 15,
+            ..Default::default()
         },
     )
     .unwrap();

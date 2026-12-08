@@ -22,12 +22,13 @@ use crate::error::Result;
 
 const VISION_MD_PATH: &str = ".ultron/vision.md";
 
-/// Options controlling heuristic strictness and verification command execution.
+/// Options controlling heuristic strictness, verification command execution, and diff mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GateOptions {
     pub strict_heuristics: bool,
     pub run_verify_cmd: bool,
     pub verify_timeout_secs: u64,
+    pub diff_already_applied: bool,
 }
 
 impl Default for GateOptions {
@@ -36,6 +37,7 @@ impl Default for GateOptions {
             strict_heuristics: false,
             run_verify_cmd: false,
             verify_timeout_secs: 120,
+            diff_already_applied: false,
         }
     }
 }
@@ -387,6 +389,32 @@ fn check_boundaries(
     }
 }
 
+fn load_base_symbols_for_applied_diff(
+    repo_root: &Path,
+    graph: &SystemGraph,
+    file: &PosixPath,
+    lang: Language,
+) -> Vec<SymbolRecord> {
+    if let Ok(out) =
+        crate::worktree::run_git(repo_root, &["show", &format!("HEAD:{}", file.as_str())])
+    {
+        if out.status.success() {
+            let base_src = String::from_utf8_lossy(&out.stdout);
+            if let Ok(extracted) = parse_source(file, &base_src, lang) {
+                return extracted.symbols;
+            }
+        }
+    }
+
+    let has_head = crate::worktree::run_git(repo_root, &["rev-parse", "--verify", "HEAD"])
+        .is_ok_and(|o| o.status.success());
+    if has_head {
+        Vec::new()
+    } else {
+        graph.symbols.get(file).cloned().unwrap_or_default()
+    }
+}
+
 fn clear_outgoing_edges(graph: &mut SystemGraph, file: &PosixPath) {
     if let Some(&idx) = graph.node_indices.get(file) {
         let outgoing: Vec<_> = graph
@@ -463,17 +491,25 @@ pub fn evaluate_diff_gate(
         &mut blocking_reasons,
     );
 
-    // 3. In-memory patch + AST re-parse for structural & heuristic analysis
+    // 3. AST re-parse for structural & heuristic analysis
     let mut working_graph = graph.clone();
     let mut patched_files: HashMap<PosixPath, (Vec<SymbolRecord>, Vec<DependencyEdge>)> =
         HashMap::new();
+    let mut base_symbols_map: HashMap<PosixPath, Vec<SymbolRecord>> = HashMap::new();
 
     for file in &touched_files {
-        let Some(file_patch) = extract_file_patch(diff_text, file) else {
-            continue;
-        };
+        let lang = file
+            .extension()
+            .map(Language::from_extension)
+            .unwrap_or(Language::Unknown);
 
         if is_file_deleted_in_diff(diff_text, file) {
+            let old_syms = if opts.diff_already_applied && is_supported_ast_language(lang) {
+                load_base_symbols_for_applied_diff(repo_root, graph, file, lang)
+            } else {
+                graph.symbols.get(file).cloned().unwrap_or_default()
+            };
+            base_symbols_map.insert(file.clone(), old_syms);
             clear_outgoing_edges(&mut working_graph, file);
             working_graph.symbols.remove(file);
             working_graph.files.remove(file);
@@ -481,17 +517,31 @@ pub fn evaluate_diff_gate(
             continue;
         }
 
-        let abs_path = repo_root.join(file.to_path_buf());
-        let base_content = std::fs::read_to_string(&abs_path).unwrap_or_default();
-        let patched_content = apply_patch_in_memory(&base_content, &file_patch)?;
+        let patched_content = if opts.diff_already_applied {
+            let abs_path = repo_root.join(file.to_path_buf());
+            match std::fs::read_to_string(&abs_path) {
+                Ok(content) => content,
+                Err(_) => continue,
+            }
+        } else {
+            let Some(file_patch) = extract_file_patch(diff_text, file) else {
+                continue;
+            };
+            let abs_path = repo_root.join(file.to_path_buf());
+            let base_content = std::fs::read_to_string(&abs_path).unwrap_or_default();
+            apply_patch_in_memory(&base_content, &file_patch)?
+        };
 
-        let lang = file
-            .extension()
-            .map(Language::from_extension)
-            .unwrap_or(Language::Unknown);
         if !is_supported_ast_language(lang) {
             continue;
         }
+
+        let old_syms = if opts.diff_already_applied {
+            load_base_symbols_for_applied_diff(repo_root, graph, file, lang)
+        } else {
+            graph.symbols.get(file).cloned().unwrap_or_default()
+        };
+        base_symbols_map.insert(file.clone(), old_syms);
 
         let extracted = parse_source(file, &patched_content, lang)?;
         clear_outgoing_edges(&mut working_graph, file);
@@ -562,7 +612,7 @@ pub fn evaluate_diff_gate(
             .collect();
 
         if !out_of_scope_callers.is_empty() {
-            if let Some(old_syms) = graph.symbols.get(file) {
+            if let Some(old_syms) = base_symbols_map.get(file) {
                 let caller_list = out_of_scope_callers.join(", ");
                 for old_sym in old_syms.iter().filter(|s| is_public_symbol(s)) {
                     let matched_new = new_syms.iter().find(|ns| {
