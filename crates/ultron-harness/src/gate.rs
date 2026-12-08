@@ -358,18 +358,7 @@ fn run_verification_command(
         combined.push_str(&buf);
     }
 
-    let lines: Vec<&str> = combined.lines().collect();
-    let tail_start = lines.len().saturating_sub(40);
-    let mut tail = lines[tail_start..].join("\n");
-    if tail.len() > 4000 {
-        let slice_from = tail.len() - 4000;
-        let boundary = tail
-            .char_indices()
-            .map(|(i, _)| i)
-            .find(|&i| i >= slice_from)
-            .unwrap_or(tail.len());
-        tail = tail[boundary..].to_string();
-    }
+    let tail = crate::runner::tail_output(&combined);
 
     let exit_code = status.and_then(|s| s.code());
     Ok((exit_code, tail, timed_out))

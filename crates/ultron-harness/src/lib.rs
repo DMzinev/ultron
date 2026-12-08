@@ -1,12 +1,16 @@
-//! Ultron Harness: Diff parsing, worktree management, surgical context, and guardrail gates.
+//! Ultron Harness: Diff parsing, worktree management, surgical context, guardrail gates, hooks, and runners.
 
+pub mod config;
 pub mod context;
 pub mod diff;
 pub mod error;
 pub mod gate;
+pub mod hook;
 pub mod renderers;
+pub mod runner;
 pub mod worktree;
 
+pub use config::{HarnessConfig, RunnerProfile};
 pub use context::{compile_surgical_context, detect_verify_command, SurgicalPacket};
 pub use diff::{
     apply_patch_in_memory, extract_file_patch, is_file_deleted_in_diff, parse_unified_diff,
@@ -14,7 +18,9 @@ pub use diff::{
 };
 pub use error::{HarnessError, Result};
 pub use gate::{evaluate_diff_gate, GateOptions};
-pub use renderers::{render_packet, PacketFormat};
-pub use worktree::{
-    MergePreflightResult, PortPool, WorktreeError, WorktreeManager, WorktreeSandbox,
+pub use hook::{
+    install_pre_commit_hook, pre_commit_hook_status, uninstall_pre_commit_hook, HookStatus,
 };
+pub use renderers::{render_packet, PacketFormat};
+pub use runner::{execute_runner, RunnerOutcome, RunnerRequest};
+pub use worktree::{StepWorktree, WorktreeManager};
