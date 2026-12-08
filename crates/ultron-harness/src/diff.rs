@@ -22,33 +22,129 @@ pub struct DiffHunk {
     pub lines: Vec<String>,
 }
 
+fn normalize_diff_path(raw: &str, expected_prefix: Option<&str>) -> Option<PosixPath> {
+    let before_tab = raw.split('\t').next().unwrap_or(raw).trim();
+    let unquoted =
+        if before_tab.len() >= 2 && before_tab.starts_with('"') && before_tab.ends_with('"') {
+            &before_tab[1..before_tab.len() - 1]
+        } else {
+            before_tab
+        };
+
+    let posix = unquoted.replace('\\', "/");
+    if posix.is_empty() || posix == "/dev/null" || posix == "dev/null" {
+        return None;
+    }
+
+    let stripped = match expected_prefix {
+        Some(prefix) => posix.strip_prefix(prefix).unwrap_or(&posix),
+        None => posix
+            .strip_prefix("a/")
+            .or_else(|| posix.strip_prefix("b/"))
+            .unwrap_or(&posix),
+    };
+
+    if stripped.is_empty() {
+        None
+    } else {
+        Some(PosixPath::new(stripped))
+    }
+}
+
+fn parse_binary_diff_line(line: &str) -> Option<Vec<PosixPath>> {
+    let rest = line
+        .strip_prefix("Binary files ")?
+        .strip_suffix(" differ")?;
+
+    let (left, right) = if let Some((l, r)) = rest.split_once(" and b/") {
+        (l, format!("b/{r}"))
+    } else if let Some((l, r)) = rest.rsplit_once(" and ") {
+        (l, r.to_string())
+    } else {
+        return None;
+    };
+
+    let left_path = normalize_diff_path(left, Some("a/"));
+    let right_path = normalize_diff_path(&right, Some("b/"));
+
+    let mut out = Vec::new();
+    match (left_path, right_path) {
+        (Some(l), Some(r)) => {
+            if l != r {
+                out.push(l);
+            }
+            out.push(r);
+        }
+        (Some(l), None) => out.push(l),
+        (None, Some(r)) => out.push(r),
+        (None, None) => {}
+    }
+    Some(out)
+}
+
+fn push_unique_path(paths: &mut Vec<PosixPath>, path: PosixPath) {
+    if !paths.contains(&path) {
+        paths.push(path);
+    }
+}
+
 /// Parse unified diff text and extract touched files and added/deleted lines.
 pub fn parse_unified_diff(diff_text: &str) -> ParsedDiff {
     let normalized = diff_text.replace("\r\n", "\n");
+    let lines: Vec<&str> = normalized.lines().collect();
     let mut touched_files = Vec::new();
     let mut added_lines = Vec::new();
     let mut added_count = 0;
     let mut deleted_count = 0;
 
+    let mut pending_old_file: Option<PosixPath> = None;
+    let mut saw_minus_header = false;
     let mut current_file: Option<PosixPath> = None;
-    let mut line_no = 1;
+    let mut line_no = 1usize;
 
-    for line in normalized.lines() {
-        if line.starts_with("+++ b/") || line.starts_with("+++ ") {
-            let path_str = line
-                .trim_start_matches("+++ b/")
-                .trim_start_matches("+++ ")
-                .trim();
-            let path = PosixPath::new(path_str);
-            if !touched_files.contains(&path) {
-                touched_files.push(path.clone());
-            }
-            current_file = Some(path);
+    for (idx, &line) in lines.iter().enumerate() {
+        let next_line = lines.get(idx + 1).copied();
+
+        if line.starts_with("diff --git ") {
+            pending_old_file = None;
+            saw_minus_header = false;
+            current_file = None;
             line_no = 1;
-        } else if line.starts_with("--- ") {
-            // Header, skip
+        } else if let Some(bin_paths) = parse_binary_diff_line(line) {
+            for p in bin_paths {
+                push_unique_path(&mut touched_files, p);
+            }
+            pending_old_file = None;
+            saw_minus_header = false;
+            current_file = None;
+            line_no = 1;
+        } else if let Some(old_raw) = line
+            .strip_prefix("--- ")
+            .filter(|_| next_line.is_some_and(|n| n.starts_with("+++ ")))
+        {
+            pending_old_file = normalize_diff_path(old_raw, Some("a/"));
+            saw_minus_header = true;
+        } else if let Some(new_raw) = line
+            .strip_prefix("+++ ")
+            .filter(|_| saw_minus_header || current_file.is_none())
+        {
+            if saw_minus_header {
+                saw_minus_header = false;
+                let new_path = normalize_diff_path(new_raw, Some("b/"));
+                if let Some(path) = new_path.or_else(|| pending_old_file.take()) {
+                    push_unique_path(&mut touched_files, path.clone());
+                    current_file = Some(path);
+                } else {
+                    current_file = None;
+                }
+                pending_old_file = None;
+                line_no = 1;
+            } else if let Some(path) = normalize_diff_path(new_raw, Some("b/")) {
+                push_unique_path(&mut touched_files, path.clone());
+                current_file = Some(path);
+                line_no = 1;
+            }
         } else if line.starts_with("@@ ") {
-            // Hunk header: @@ -1,5 +1,6 @@
             if let Some(plus_idx) = line.find('+') {
                 if let Some(comma_or_space) = line[plus_idx + 1..].find([',', ' ']) {
                     if let Ok(num) =
@@ -58,15 +154,15 @@ pub fn parse_unified_diff(diff_text: &str) -> ParsedDiff {
                     }
                 }
             }
-        } else if line.starts_with('+') && !line.starts_with("+++") {
+        } else if let Some(added) = line.strip_prefix('+') {
             added_count += 1;
             if let Some(ref cf) = current_file {
-                added_lines.push((cf.clone(), line_no, line[1..].to_string()));
+                added_lines.push((cf.clone(), line_no, added.to_string()));
             }
             line_no += 1;
-        } else if line.starts_with('-') && !line.starts_with("---") {
+        } else if line.starts_with('-') {
             deleted_count += 1;
-        } else {
+        } else if !line.starts_with('\\') {
             line_no += 1;
         }
     }
@@ -77,6 +173,72 @@ pub fn parse_unified_diff(diff_text: &str) -> ParsedDiff {
         deleted_lines_count: deleted_count,
         added_lines,
     }
+}
+
+/// Extract the per-file unified diff section for `target` if it contains at least one text hunk.
+pub fn extract_file_patch(diff_text: &str, target: &PosixPath) -> Option<String> {
+    let normalized = diff_text.replace("\r\n", "\n");
+    let lines: Vec<&str> = normalized.lines().collect();
+    if lines.is_empty() {
+        return None;
+    }
+
+    let mut sections: Vec<Vec<&str>> = Vec::new();
+    let mut current: Vec<&str> = Vec::new();
+    let mut current_has_plus_header = false;
+
+    for (idx, &line) in lines.iter().enumerate() {
+        let next_line = lines.get(idx + 1).copied();
+        let starts_new_raw_file = current_has_plus_header
+            && line.starts_with("--- ")
+            && next_line.is_some_and(|n| n.starts_with("+++ "));
+
+        if (line.starts_with("diff --git ") && !current.is_empty()) || starts_new_raw_file {
+            sections.push(std::mem::take(&mut current));
+            current_has_plus_header = false;
+        }
+
+        if line.starts_with("+++ ") && current.last().is_some_and(|prev| prev.starts_with("--- ")) {
+            current_has_plus_header = true;
+        }
+        current.push(line);
+    }
+
+    if !current.is_empty() {
+        sections.push(current);
+    }
+
+    for mut section in sections {
+        let joined = section.join("\n");
+        let parsed = parse_unified_diff(&joined);
+        let has_hunks = section.iter().any(|l| l.starts_with("@@ "));
+        if has_hunks && parsed.touched_files.contains(target) {
+            while section.last().is_some_and(|l| l.is_empty()) {
+                section.pop();
+            }
+            return Some(section.join("\n"));
+        }
+    }
+
+    None
+}
+
+/// Return true if `target` is explicitly deleted (`+++ /dev/null`) in `diff_text`.
+pub fn is_file_deleted_in_diff(diff_text: &str, target: &PosixPath) -> bool {
+    let normalized = diff_text.replace("\r\n", "\n");
+    let lines: Vec<&str> = normalized.lines().collect();
+    for (idx, &line) in lines.iter().enumerate() {
+        if let Some(old_raw) = line.strip_prefix("--- ") {
+            if let Some(new_raw) = lines.get(idx + 1).and_then(|n| n.strip_prefix("+++ ")) {
+                if normalize_diff_path(new_raw, Some("b/")).is_none()
+                    && normalize_diff_path(old_raw, Some("a/")).as_ref() == Some(target)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Parse a hunk header string into (old_start, old_count, new_start, new_count).
@@ -279,5 +441,28 @@ mod tests {
 
         let corrupted = "@@ invalid header @@";
         assert!(apply_patch_in_memory(base, corrupted).is_err());
+    }
+
+    #[test]
+    fn test_extract_file_patch_splits_multi_file_diffs() {
+        let diff = "\
+--- a/a.rs
++++ b/a.rs
+@@ -1,1 +1,1 @@
+-fn a() {}
++fn a() { 1; }
+--- a/b.rs
++++ b/b.rs
+@@ -1,1 +1,1 @@
+-fn b() {}
++fn b() { 2; }
+";
+        let pa = extract_file_patch(diff, &PosixPath::new("a.rs")).unwrap();
+        assert!(pa.contains("fn a() { 1; }"));
+        assert!(!pa.contains("fn b()"));
+
+        let pb = extract_file_patch(diff, &PosixPath::new("b.rs")).unwrap();
+        assert!(pb.contains("fn b() { 2; }"));
+        assert!(!pb.contains("fn a()"));
     }
 }
