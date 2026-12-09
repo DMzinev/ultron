@@ -1,0 +1,25 @@
+[package]
+name = "ultron-web"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Thin Axum Control Room web server and embedded SPA for Ultron v2"
+
+[dependencies]
+ultron-core = { path = "../ultron-core" }
+ultron-parser = { path = "../ultron-parser" }
+ultron-store = { path = "../ultron-store" }
+ultron-harness = { path = "../ultron-harness" }
+ultron-mcp = { path = "../ultron-mcp" }
+axum = { workspace = true }
+rust-embed = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+reqwest = { workspace = true }

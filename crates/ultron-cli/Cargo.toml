@@ -17,6 +17,7 @@ ultron-parser = { path = "../ultron-parser" }
 ultron-store = { path = "../ultron-store" }
 ultron-harness = { path = "../ultron-harness" }
 ultron-mcp = { path = "../ultron-mcp" }
+ultron-web = { path = "../ultron-web" }
 clap = { workspace = true }
 colored = { workspace = true }
 tokio = { workspace = true }

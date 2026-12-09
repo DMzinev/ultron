@@ -11,8 +11,8 @@ use clap::{Parser, Subcommand};
 use commands::{
     handle_abort, handle_approve, handle_blast_radius, handle_connect, handle_context, handle_gate,
     handle_hook, handle_init, handle_mcp, handle_plan_add, handle_plan_approve, handle_plan_list,
-    handle_plan_show, handle_rollback, handle_run, handle_scan, handle_status, handle_vision,
-    normalize_root,
+    handle_plan_show, handle_rollback, handle_run, handle_scan, handle_status, handle_ui,
+    handle_vision, normalize_root,
 };
 
 #[derive(Parser)]
@@ -151,6 +151,17 @@ enum Commands {
 
     /// Run native stdio JSON-RPC 2.0 MCP server
     Mcp,
+
+    /// Launch local Control Room web UI backed by real harness state
+    Ui {
+        /// Port to bind on 127.0.0.1
+        #[arg(long, default_value_t = 8000)]
+        port: u16,
+
+        /// Do not automatically open the browser
+        #[arg(long)]
+        no_open: bool,
+    },
 
     /// Show vision lock state, active step, dead-PID warnings, and compression telemetry
     Status {
@@ -333,6 +344,7 @@ fn main() -> Result<()> {
                     handle_scan(&scan_root, &format)?;
                 }
                 Commands::BlastRadius { target } => handle_blast_radius(&root, &target)?,
+                Commands::Ui { port, no_open } => handle_ui(&root, port, no_open)?,
                 Commands::Mcp => unreachable!(),
             }
         }
@@ -388,6 +400,7 @@ mod tests {
         assert!(Cli::try_parse_from(["ultron", "gate", "--staged"]).is_ok());
         assert!(Cli::try_parse_from(["ultron", "abort"]).is_ok());
         assert!(Cli::try_parse_from(["ultron", "status", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["ultron", "ui", "--port", "8080", "--no-open"]).is_ok());
         let _ = build_graph;
     }
 

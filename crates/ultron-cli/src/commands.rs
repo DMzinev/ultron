@@ -1348,3 +1348,46 @@ pub fn handle_blast_radius(root: &Path, target_file: &str) -> Result<()> {
     );
     Ok(())
 }
+
+pub fn handle_ui(root: &Path, port: u16, no_open: bool) -> Result<()> {
+    let rt = tokio::runtime::Runtime::new()
+        .context("failed to initialize tokio runtime for Control Room UI")?;
+    rt.block_on(async move {
+        let state = std::sync::Arc::new(
+            ultron_web::WebAppState::open_repo(root.to_path_buf())
+                .map_err(|e| anyhow::anyhow!("{e}"))?,
+        );
+        let addr = format!("127.0.0.1:{port}");
+        let listener = tokio::net::TcpListener::bind(&addr)
+            .await
+            .with_context(|| format!("failed to bind {addr}"))?;
+        let actual_addr = listener.local_addr()?;
+        let url = format!("http://{actual_addr}");
+
+        println!(
+            "{} {}",
+            "Ultron v2 Control Room listening at".green().bold(),
+            url.cyan().underline()
+        );
+        println!("  Repository : {}", state.repo_root.display());
+        println!("  Press Ctrl+C to stop.");
+
+        if !no_open {
+            launch_browser(&url);
+        }
+
+        ultron_web::serve_listener(listener, state)
+            .await
+            .context("Control Room server error")?;
+        Ok(())
+    })
+}
+
+fn launch_browser(url: &str) {
+    #[cfg(target_os = "windows")]
+    let _ = Command::new("cmd").args(["/C", "start", "", url]).spawn();
+    #[cfg(target_os = "macos")]
+    let _ = Command::new("open").arg(url).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let _ = Command::new("xdg-open").arg(url).spawn();
+}
