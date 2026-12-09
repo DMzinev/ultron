@@ -160,12 +160,18 @@ pub fn summarize_codebase(graph: &SystemGraph, vision: &VisionDoc) -> CodebaseOv
         let callers: Vec<String> = graph
             .immediate_callers(path)
             .into_iter()
+            .filter(|p| graph.files.contains_key(p))
             .map(|p| p.as_str().to_string())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
             .collect();
         let dependencies: Vec<String> = graph
             .immediate_dependencies(path)
             .into_iter()
+            .filter(|p| graph.files.contains_key(p))
             .map(|p| p.as_str().to_string())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
             .collect();
 
         let sym_records = graph.symbols.get(path).map(Vec::as_slice).unwrap_or(&[]);
@@ -262,7 +268,7 @@ pub fn summarize_codebase(graph: &SystemGraph, vision: &VisionDoc) -> CodebaseOv
     shared_files.truncate(5);
 
     CodebaseOverview {
-        total_files: graph.file_count(),
+        total_files: files.len(),
         total_edges: graph.edge_count(),
         health_score,
         areas,
