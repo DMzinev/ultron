@@ -236,7 +236,7 @@ enum PlanAction {
         criteria: Vec<String>,
         #[arg(long)]
         verify: Option<String>,
-        #[arg(long, default_value_t = 1500)]
+        #[arg(long, default_value_t = 0)]
         budget: usize,
         #[arg(long)]
         json: bool,
@@ -351,7 +351,7 @@ fn main() -> Result<()> {
         }
         None => {
             init_default_logging();
-            handle_scan(&root, "table")?;
+            handle_ui(&root, 8000, false)?;
         }
     }
 
@@ -385,6 +385,7 @@ mod tests {
 
     #[test]
     fn test_cli_parsing_smoke() {
+        assert!(Cli::try_parse_from(["ultron"]).is_ok());
         assert!(Cli::try_parse_from(["ultron", "scan", "--format", "json"]).is_ok());
         assert!(Cli::try_parse_from(["ultron", "init"]).is_ok());
         assert!(Cli::try_parse_from(["ultron", "vision", "lock"]).is_ok());

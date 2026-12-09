@@ -78,29 +78,7 @@ pub fn handle_init(root: &Path) -> Result<()> {
     let _ = ensure_ultron_git_exclude(root);
 
     let vp = vision_file_path(root);
-    let created_vision = if !vp.is_file() {
-        let repo_name = root
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("repository");
-        let starter = VisionDoc {
-            summary: format!(
-                "Maintain clean architectural boundaries and verified incremental changes in {repo_name}."
-            ),
-            goals: vec!["Ship scoped, verified changes without breaking callers".to_string()],
-            non_goals: vec!["Unplanned cross-module refactors outside step scope".to_string()],
-            decisions: vec!["Enforce vision lock and diff gating before merge".to_string()],
-            rules: Vec::new(),
-            locked: false,
-            dirty: false,
-            content_hash: String::new(),
-        };
-        store.save_vision_atomic(&repo_id, &vp, &starter, None)?;
-        true
-    } else {
-        let _ = store.sync_and_verify_vision(&repo_id, &vp)?;
-        false
-    };
+    let created_vision = store.ensure_starter_vision(&repo_id, root)?;
 
     let verify_cmd = detect_verify_command(root);
     println!("{}", "Initialized Ultron v2 Harness".green().bold());
@@ -398,7 +376,7 @@ pub fn handle_context(
     } else {
         let rel = to_relative_posix(root, Path::new(target));
         (
-            ad_hoc_step(vec![rel.as_str().to_string()], budget.unwrap_or(1500)),
+            ad_hoc_step(vec![rel.as_str().to_string()], budget.unwrap_or(0)),
             false,
         )
     };
@@ -629,7 +607,7 @@ fn resolve_gate_step(
     {
         return Ok((approved, false));
     }
-    Ok((ad_hoc_step(default_allowed, 1500), false))
+    Ok((ad_hoc_step(default_allowed, 0), false))
 }
 
 fn print_gate_verdict(verdict: &GateVerdict, json: bool) -> Result<()> {
@@ -1278,16 +1256,17 @@ pub fn handle_ui(root: &Path, port: u16, no_open: bool) -> Result<()> {
             ultron_web::WebAppState::open_repo(root.to_path_buf())
                 .map_err(|e| anyhow::anyhow!("{e}"))?,
         );
-        let addr = format!("127.0.0.1:{port}");
-        let listener = tokio::net::TcpListener::bind(&addr)
+        let (listener, actual_port) = ultron_web::bind_available_port(port)
             .await
-            .with_context(|| format!("failed to bind {addr}"))?;
-        let actual_addr = listener.local_addr()?;
-        let url = format!("http://{actual_addr}");
+            .with_context(|| format!("failed to bind any loopback port near {port}"))?;
+        let url = format!("http://127.0.0.1:{actual_port}");
 
+        if actual_port != port {
+            println!("  Note       : port {port} busy; switched to {actual_port}");
+        }
         println!(
             "{} {}",
-            "Ultron v2 Control Room listening at".green().bold(),
+            "Ultron workspace listening at".green().bold(),
             url.cyan().underline()
         );
         println!("  Repository : {}", state.repo_root.display());

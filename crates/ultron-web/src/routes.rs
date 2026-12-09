@@ -271,7 +271,7 @@ pub async fn create_step(
             forbidden_files: req.forbidden_files,
             acceptance_criteria: req.acceptance_criteria,
             verify_cmd,
-            token_budget: req.token_budget.unwrap_or(1500),
+            token_budget: req.token_budget.unwrap_or(0),
         },
     )?;
 

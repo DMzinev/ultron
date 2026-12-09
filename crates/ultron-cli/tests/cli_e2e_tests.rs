@@ -435,3 +435,40 @@ fn test_cli_run_api_runner_end_to_end() {
         "expected updated hello() in src/lib.rs:\n{merged}"
     );
 }
+
+#[test]
+fn test_bare_ultron_auto_inits_and_picks_free_port() {
+    let temp = TempRepo::new("auto-init-free-port");
+    let repo = temp.path();
+
+    // Uninitialized non-git directory with one source file
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("src/app.py"),
+        "def calculate_total(price: float) -> float:\n    return price\n",
+    )
+    .unwrap();
+
+    // Auto-init via WebAppState::open_repo (used by bare `ultron` and `ultron ui`)
+    let state = ultron_web::WebAppState::open_repo(repo.to_path_buf())
+        .expect("open_repo should auto-init uninitialized folder cleanly");
+    assert!(repo.join(".ultron/harness.db").is_file());
+    assert!(repo.join(".ultron/vision.md").is_file());
+
+    let vision = state
+        .store
+        .sync_and_verify_vision(&state.repo_id, &repo.join(".ultron/vision.md"))
+        .expect("starter vision should sync cleanly");
+    assert!(!vision.dirty);
+    assert!(!vision.summary.trim().is_empty());
+
+    // Port fallback: occupy a port and verify bind_available_port skips it cleanly
+    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+    let occupied_port = occupied.local_addr().unwrap().port();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (_listener, chosen_port) = rt
+        .block_on(ultron_web::bind_available_port(occupied_port))
+        .expect("should fall back to an available port");
+    assert_ne!(chosen_port, occupied_port);
+    assert!(chosen_port > occupied_port && chosen_port <= occupied_port.saturating_add(20));
+}

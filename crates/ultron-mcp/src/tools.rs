@@ -365,8 +365,7 @@ fn handle_propose_plan(args: &Value, ctx: &RepoContext) -> Result<ToolCallResult
             .get("token_budget")
             .and_then(|v| v.as_u64())
             .map(|n| n as usize)
-            .filter(|&n| n > 0)
-            .unwrap_or(1200);
+            .unwrap_or(0);
 
         let created = store.create_step(
             &ctx.repo_id,
@@ -469,7 +468,7 @@ fn handle_get_surgical_context(args: &Value, ctx: &RepoContext) -> Result<ToolCa
     let mut step = if let Some(id) = step_id {
         find_repo_step(&store, &ctx.repo_id, id)?
     } else if let Some(target) = target_file {
-        ad_hoc_step(vec![target.to_string()], budget_override.unwrap_or(1200))
+        ad_hoc_step(vec![target.to_string()], budget_override.unwrap_or(0))
     } else if let Some(active) = store.get_active_step(&ctx.repo_id)? {
         active
     } else {
@@ -528,7 +527,7 @@ fn handle_validate_diff(args: &Value, ctx: &RepoContext) -> Result<ToolCallResul
     } else {
         let allowed = string_array_arg(args, "allowed_files");
         if !allowed.is_empty() {
-            ad_hoc_step(allowed, 1200)
+            ad_hoc_step(allowed, 0)
         } else if let Some(active) = store.get_active_step(&ctx.repo_id)? {
             active
         } else {

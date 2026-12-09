@@ -107,11 +107,8 @@ impl WebAppState {
         let store = Arc::new(SqliteStore::open(ultron_dir.join("harness.db"))?);
         let repo_id = repo_id_for_root(&repo_root);
         store.ensure_repository(&repo_id, &repo_root.to_string_lossy())?;
-
-        let vp = ultron_dir.join("vision.md");
-        if vp.is_file() {
-            let _ = store.sync_and_verify_vision(&repo_id, &vp);
-        }
+        let _ = ultron_harness::ensure_ultron_git_exclude(&repo_root);
+        let _ = store.ensure_starter_vision(&repo_id, &repo_root)?;
 
         let graph = Arc::new(RwLock::new(
             build_repo_graph(&repo_root).unwrap_or_default(),
@@ -165,6 +162,26 @@ pub fn create_router(state: Arc<WebAppState>) -> Router {
         .route("/api/v1/steps/:id/abort", post(routes::abort_step))
         .fallback(assets::serve_spa)
         .with_state(state)
+}
+
+/// Bind `preferred` on `127.0.0.1`, falling back through `preferred..=preferred+20` if occupied.
+pub async fn bind_available_port(
+    preferred: u16,
+) -> std::io::Result<(tokio::net::TcpListener, u16)> {
+    let end = preferred.saturating_add(20);
+    let mut last_err = None;
+    for port in preferred..=end {
+        match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+            Ok(listener) => {
+                let actual = listener.local_addr().map(|a| a.port()).unwrap_or(port);
+                return Ok((listener, actual));
+            }
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::AddrInUse, "no free port found")
+    }))
 }
 
 /// Serve the Control Room Axum router on an already-bound TCP listener.

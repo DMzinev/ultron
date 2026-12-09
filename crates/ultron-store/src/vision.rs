@@ -218,6 +218,35 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Ensure `.ultron/vision.md` exists (creating a clean starter contract if absent) and sync SQLite.
+    /// Returns `Ok(true)` if a new starter file was created, `Ok(false)` if an existing file was synced.
+    pub fn ensure_starter_vision(&self, repo_id: &str, repo_root: &Path) -> Result<bool> {
+        let vp = repo_root.join(".ultron").join("vision.md");
+        if vp.is_file() {
+            let _ = self.sync_and_verify_vision(repo_id, &vp)?;
+            return Ok(false);
+        }
+        let repo_name = repo_root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("repository");
+        let starter = VisionDoc {
+            summary: format!(
+                "Keep {repo_name} clean, understandable, and safe to change step by step."
+            ),
+            goals: vec!["Make targeted changes without breaking existing callers".to_string()],
+            non_goals: vec!["Unplanned rewrites outside the approved step".to_string()],
+            decisions: vec!["Review every AI change before accepting it".to_string()],
+            rules: Vec::new(),
+            locked: false,
+            dirty: false,
+            content_hash: String::new(),
+        };
+        self.save_vision_atomic(repo_id, &vp, &starter, None)?;
+        Ok(true)
+    }
+
     /// Parse `.ultron/vision.md` and verify against the stored lock hash (fail-closed on tamper).
     pub fn sync_and_verify_vision(&self, repo_id: &str, vision_path: &Path) -> Result<VisionDoc> {
         let md = fs::read_to_string(vision_path)?;

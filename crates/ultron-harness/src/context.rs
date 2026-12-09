@@ -312,7 +312,9 @@ pub fn compile_surgical_context(
         compression_pct: 0.0,
     };
 
-    trim_to_budget(&mut packet, step.token_budget);
+    if step.token_budget > 0 {
+        trim_to_budget(&mut packet, step.token_budget);
+    }
     packet.packet_tokens = measure_markdown_tokens(&packet);
     packet.compression_pct = if neighborhood_baseline_tokens > 0 {
         let saved = neighborhood_baseline_tokens as f64 - packet.packet_tokens as f64;

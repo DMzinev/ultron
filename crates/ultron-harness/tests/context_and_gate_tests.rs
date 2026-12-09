@@ -651,3 +651,68 @@ fn test_gate_runs_verify_cmd_when_enabled_and_flags_phantom_internal_import() {
     assert_eq!(pass_verdict.verify_exit_code, Some(0));
     assert!(pass_verdict.verify_output_tail.contains("verified"));
 }
+
+#[test]
+fn test_auto_smart_scoping_keeps_all_target_and_caller_signatures() {
+    let dir = TempDir::new("auto_smart_scoping");
+    let root = dir.path();
+
+    let mut target_src = String::new();
+    for idx in 1..=10 {
+        target_src.push_str(&format!(
+            "pub fn target_fn_{idx}(val: i32) -> i32 {{\n    let a = val + {idx};\n    let b = a * 2;\n    let c = b - 1;\n    let d = c + 10;\n    d + {idx}\n}}\n\n"
+        ));
+    }
+
+    let caller_src = "use crate::target;\npub fn caller_one() -> i32 { target::target_fn_1(1) }\npub fn caller_two() -> i32 { target::target_fn_2(2) }\npub fn caller_three() -> i32 { target::target_fn_3(3) }\n";
+    let unrelated_src = "pub fn unrelated_helper() -> i32 { 999 }\n";
+
+    let graph = index_files(
+        root,
+        &[
+            ("src/target.rs", Language::Rust, &target_src),
+            ("src/caller.rs", Language::Rust, caller_src),
+            ("src/unrelated.rs", Language::Rust, unrelated_src),
+        ],
+    );
+
+    let vision = locked_vision(vec![]);
+    let auto_step = make_step(vec!["src/target.rs"], vec![], 0);
+    let auto_packet = compile_surgical_context(root, &graph, &vision, &auto_step).unwrap();
+
+    for idx in 1..=10 {
+        let needle = format!("target_fn_{idx}");
+        assert!(
+            auto_packet
+                .target_signatures
+                .iter()
+                .any(|s| s.contains(&needle)),
+            "auto smart scoping truncated target signature {needle}"
+        );
+    }
+    for caller in ["caller_one", "caller_two", "caller_three"] {
+        assert!(
+            auto_packet
+                .caller_signatures
+                .iter()
+                .any(|s| s.contains(caller)),
+            "auto smart scoping truncated caller signature {caller}"
+        );
+    }
+    assert!(
+        auto_packet.packet_tokens < auto_packet.neighborhood_baseline_tokens,
+        "expected compression: packet={} vs baseline={}",
+        auto_packet.packet_tokens,
+        auto_packet.neighborhood_baseline_tokens
+    );
+    assert!(auto_packet.compression_pct > 0.0);
+
+    // Explicit tight cap must still enforce hard budget trimming
+    let capped_step = make_step(vec!["src/target.rs"], vec![], 250);
+    let capped_packet = compile_surgical_context(root, &graph, &vision, &capped_step).unwrap();
+    assert!(
+        capped_packet.packet_tokens <= 250,
+        "explicit budget cap violated: {}",
+        capped_packet.packet_tokens
+    );
+}
