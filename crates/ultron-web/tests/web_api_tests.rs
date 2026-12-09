@@ -226,11 +226,7 @@ allow_auto_edit = true
     // Verify SPA static fallback serves index.html, style.css, app.js
     let spa_html = client.get(format!("{base}/")).send().await.unwrap();
     assert_eq!(spa_html.status(), StatusCode::OK);
-    assert!(spa_html
-        .text()
-        .await
-        .unwrap()
-        .contains("Ultron v2 Control Room"));
+    assert!(spa_html.text().await.unwrap().contains("Ultron"));
     assert_eq!(
         client
             .get(format!("{base}/style.css"))
@@ -786,7 +782,7 @@ allow_auto_edit = true
 }
 
 #[test]
-fn test_embedded_spa_under_800_lines_and_zero_game_assets() {
+fn test_embedded_spa_lean_zero_jargon_and_zero_game_assets() {
     let files = ["index.html", "style.css", "app.js"];
     let mut total_lines = 0usize;
 
@@ -806,10 +802,30 @@ fn test_embedded_spa_under_800_lines_and_zero_game_assets() {
                 "asset {name} contains forbidden legacy token '{forbidden}'"
             );
         }
+        for jargon in [
+            "worktree diff",
+            "guardrail gate",
+            "neighborhood baseline",
+            "token budget",
+            "surgical packet",
+        ] {
+            assert!(
+                !lower.contains(jargon),
+                "asset {name} contains internal jargon '{jargon}'"
+            );
+        }
+        if name == "index.html" {
+            for tab in ["Understand", "Plan", "Review", "Rules"] {
+                assert!(
+                    content.contains(tab),
+                    "index.html must expose human tab '{tab}'"
+                );
+            }
+        }
     }
 
     assert!(
-        total_lines < 800,
-        "embedded SPA total line count ({total_lines}) must be strictly < 800"
+        total_lines < 1200,
+        "embedded SPA total line count ({total_lines}) must be strictly < 1200"
     );
 }

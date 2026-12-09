@@ -1,107 +1,179 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Ultron v2 — Control Room</title>
-  <link rel="stylesheet" href="/style.css" />
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Ultron — Code Clarity &amp; AI Guardrails</title>
+  <link rel="stylesheet" href="/style.css">
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
-      <span class="brand-mark">U</span>
+      <span class="logo">U</span>
       <div>
-        <h1>Ultron v2 Control Room</h1>
-        <div id="repo-meta" class="muted mono">Loading repository...</div>
+        <div class="title-row">
+          <h1>Ultron</h1>
+          <span id="repoName" class="repo-name">Loading repository...</span>
+        </div>
+        <div id="repoPath" class="muted small"></div>
       </div>
     </div>
-    <div class="topbar-badges">
-      <span id="health-badge" class="pill">Health --</span>
-      <span id="vision-badge" class="pill">Vision --</span>
-      <button id="btn-refresh" class="btn btn-ghost" type="button">Refresh</button>
+    <div class="top-meta">
+      <span id="savingsBadge" class="pill neutral hidden"></span>
+      <span id="lockBadge" class="pill neutral">Checking rules...</span>
     </div>
   </header>
 
-  <section class="telemetry-strip" aria-label="Neighborhood Token Savings">
-    <div class="metric"><span class="label">Packet Tokens</span><strong id="tel-packet">0</strong></div>
-    <div class="metric"><span class="label">Neighborhood Baseline</span><strong id="tel-baseline">0</strong></div>
-    <div class="metric"><span class="label">Context Saved</span><strong id="tel-saved">0.0%</strong></div>
-    <div class="metric"><span class="label">Gate Pass / Fail</span><strong id="tel-gate">0 / 0</strong></div>
-    <div class="metric"><span class="label">Active Step</span><strong id="tel-active">none</strong></div>
-  </section>
+  <nav class="tabbar" role="tablist" aria-label="Workspace sections">
+    <button type="button" class="tab active" role="tab" aria-selected="true" data-tab="understand">Understand</button>
+    <button type="button" class="tab" role="tab" aria-selected="false" data-tab="plan">Plan <span id="planCount" class="count hidden">0</span></button>
+    <button type="button" class="tab" role="tab" aria-selected="false" data-tab="review">Review <span id="reviewDot" class="dot hidden"></span></button>
+    <button type="button" class="tab" role="tab" aria-selected="false" data-tab="rules">Rules &amp; AI Tools</button>
+  </nav>
 
-  <div id="toast" class="toast hidden" role="status"></div>
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
-  <main class="grid">
-    <section class="panel">
-      <div class="panel-head">
-        <h2>Product Vision &amp; Rules</h2>
-        <div class="row-actions">
-          <button id="btn-lock-vision" class="btn btn-ok" type="button">Lock</button>
-          <button id="btn-unlock-vision" class="btn btn-ghost" type="button">Unlock</button>
-        </div>
+  <main class="container">
+    <section id="tab-understand" class="tab-panel active" role="tabpanel">
+      <div class="stats-grid">
+        <div class="stat-card"><span class="stat-label">Files</span><strong id="statFiles">-</strong></div>
+        <div class="stat-card"><span class="stat-label">Connections</span><strong id="statEdges">-</strong></div>
+        <div class="stat-card"><span class="stat-label">Code health</span><strong id="statHealth">-</strong></div>
+        <div class="stat-card"><span class="stat-label">Protected files</span><strong id="statProtected">-</strong></div>
+        <button id="refreshMapBtn" type="button" class="btn secondary">Refresh map</button>
       </div>
-      <form id="vision-form" class="stack">
-        <label>Summary <textarea id="v-summary" rows="3" required></textarea></label>
-        <label>Goals <small>(one per line)</small><textarea id="v-goals" rows="3"></textarea></label>
-        <label>Non-Goals <small>(one per line)</small><textarea id="v-nongoals" rows="2"></textarea></label>
-        <label>Key Decisions <small>(one per line)</small><textarea id="v-decisions" rows="2"></textarea></label>
-        <label>Structural Rules <small>(protected: glob | forbid_import: a -&gt; b | max_complexity: N)</small>
-          <textarea id="v-rules" rows="3" class="mono"></textarea>
-        </label>
-        <div class="row-between">
-          <span id="v-hash" class="muted mono">hash: --</span>
-          <button class="btn btn-primary" type="submit">Save Vision</button>
-        </div>
-      </form>
-    </section>
 
-    <section class="panel">
-      <div class="panel-head">
-        <h2>Sequential Step Queue</h2>
-        <span id="steps-count" class="muted">0 steps</span>
-      </div>
-      <div id="steps-list" class="steps-list"></div>
-      <details class="create-box" open>
-        <summary>Create Plan Step</summary>
-        <form id="step-form" class="stack">
-          <label>Title <input id="s-title" type="text" placeholder="Add bounded helper" required /></label>
-          <label>Intent <input id="s-intent" type="text" placeholder="Describe exact change" /></label>
-          <label>Allowed Files <small>(comma-separated globs)</small>
-            <input id="s-allow" type="text" placeholder="src/lib.rs, tests/**" class="mono" />
-          </label>
-          <label>Forbidden Files <small>(comma-separated globs)</small>
-            <input id="s-forbid" type="text" placeholder="src/auth/**" class="mono" />
-          </label>
-          <div class="row-2">
-            <label>Verify Cmd <input id="s-verify" type="text" placeholder="auto-detect" class="mono" /></label>
-            <label>Token Budget <input id="s-budget" type="number" value="1500" min="200" /></label>
+      <div id="warningsBox" class="card warn-card hidden"></div>
+
+      <div class="understand-layout">
+        <div class="card list-pane">
+          <div class="pane-head">
+            <h2>Codebase map</h2>
+            <input id="fileSearch" type="search" placeholder="Filter files or functions...">
           </div>
-          <button class="btn btn-primary" type="submit">Add Draft Step</button>
-        </form>
-      </details>
+          <div id="areaPills" class="chip-row"></div>
+          <div id="fileList" class="file-list"></div>
+        </div>
+
+        <div class="card detail-pane" id="fileDetail">
+          <p class="muted">Select a file on the left to see what it does, who uses it, and whether it should be protected.</p>
+        </div>
+      </div>
     </section>
 
-    <section class="panel">
-      <div class="panel-head">
-        <h2>Worktree Diff &amp; Guardrail Gate</h2>
-        <span id="selected-step-label" class="muted mono">no step selected</span>
+    <section id="tab-plan" class="tab-panel" role="tabpanel">
+      <div class="card">
+        <h2>Plan your next change</h2>
+        <p class="muted">Describe what you want to build or fix. Ultron picks only the relevant files, protects sensitive code automatically, and scopes context without cutting tasks short.</p>
+        <form id="proposeForm" class="stack">
+          <label for="goalInput">What do you want to build or fix?</label>
+          <textarea id="goalInput" rows="2" placeholder="e.g. Add discount pricing calculation without touching auth"></textarea>
+          <div class="row">
+            <button type="submit" class="btn primary">Propose plan</button>
+          </div>
+        </form>
+
+        <details class="manual-drawer">
+          <summary>Add a step manually</summary>
+          <form id="manualStepForm" class="stack drawer-body">
+            <div class="two-col">
+              <div><label for="mTitle">Step title</label><input id="mTitle" type="text" placeholder="Short action title"></div>
+              <div><label for="mVerify">Test command (optional)</label><input id="mVerify" type="text" placeholder="e.g. cargo test or pytest"></div>
+            </div>
+            <div><label for="mIntent">What should change?</label><input id="mIntent" type="text" placeholder="Plain description of the expected change"></div>
+            <div><label for="mAllow">Allowed files (comma-separated)</label><input id="mAllow" type="text" placeholder="e.g. src/pricing.py"></div>
+            <div><button type="submit" class="btn secondary">Add draft step</button></div>
+          </form>
+        </details>
       </div>
-      <div id="step-controls" class="controls-bar">
-        <select id="runner-select" aria-label="Runner"></select>
-        <button id="btn-approve-plan" class="btn btn-ghost" type="button">Approve Plan</button>
-        <button id="btn-run-step" class="btn btn-primary" type="button">Run</button>
-        <button id="btn-gate-step" class="btn btn-ghost" type="button">Gate</button>
-        <button id="btn-merge-step" class="btn btn-ok" type="button">Merge</button>
-        <button id="btn-rollback-step" class="btn btn-warn" type="button">Rollback</button>
-        <button id="btn-abort-step" class="btn btn-danger" type="button">Abort</button>
+
+      <div class="card">
+        <h2>Planned steps</h2>
+        <div id="stepsList" class="stack"></div>
       </div>
-      <div id="verdict-panel" class="verdict-box muted">Select a step to inspect gate verdict and diff.</div>
-      <div class="subhead">
-        <span id="diff-title">Live Diff / Surgical Packet</span>
-        <button id="btn-reload-diff" class="btn btn-ghost btn-sm" type="button">Reload Diff</button>
+    </section>
+
+    <section id="tab-review" class="tab-panel" role="tabpanel">
+      <div class="card">
+        <div class="row between">
+          <div>
+            <h2>Review changes</h2>
+            <p class="muted">Inspect what changed in plain English and check safety rules before accepting code.</p>
+          </div>
+          <select id="reviewStepSelect" aria-label="Select step to review"></select>
+        </div>
+        <div id="reviewLockBanner" class="warn-banner hidden">
+          <span>Lock project rules first so AI edits can be verified cleanly.</span>
+          <button id="reviewLockBtn" type="button" class="btn primary small-btn">Lock rules</button>
+        </div>
+        <div id="reviewBody" class="stack"></div>
       </div>
-      <pre id="diff-view" class="diff-view mono">No diff loaded.</pre>
+    </section>
+
+    <section id="tab-rules" class="tab-panel" role="tabpanel">
+      <div class="two-col">
+        <div class="card stack">
+          <div class="row between">
+            <h2>Project rules &amp; vision</h2>
+            <button id="toggleLockBtn" type="button" class="btn secondary">Lock rules</button>
+          </div>
+          <p class="muted">Keep rules locked while an AI assistant works so it cannot rewrite goals or edit protected files.</p>
+          <label for="vSummary">Project goal</label>
+          <textarea id="vSummary" rows="2"></textarea>
+          <label for="vGoals">Priorities (one per line)</label>
+          <textarea id="vGoals" rows="3"></textarea>
+          <label for="vNonGoals">Do not do (one per line)</label>
+          <textarea id="vNonGoals" rows="2"></textarea>
+          <div class="row">
+            <button id="saveVisionBtn" type="button" class="btn primary">Save rules</button>
+          </div>
+        </div>
+
+        <div class="stack">
+          <div class="card stack">
+            <h2>Protected files</h2>
+            <p class="muted">Files listed here are off-limits unless you unprotect them.</p>
+            <div id="protectedChips" class="chip-row"></div>
+            <div class="row">
+              <input id="protectPathInput" type="text" placeholder="e.g. src/auth/** or Cargo.toml">
+              <button id="addProtectBtn" type="button" class="btn secondary">Protect path</button>
+            </div>
+
+            <h3>Forbidden connections</h3>
+            <p class="muted">Prevent one part of the codebase from importing another.</p>
+            <div id="forbidChips" class="chip-row"></div>
+            <div class="row">
+              <input id="forbidFromInput" type="text" placeholder="From (e.g. ui/**)">
+              <input id="forbidToInput" type="text" placeholder="To (e.g. db/**)">
+              <button id="addForbidBtn" type="button" class="btn secondary">Add rule</button>
+            </div>
+          </div>
+
+          <div class="card stack">
+            <h2>Connect your AI tool</h2>
+            <p class="muted">Link your coding assistant so it follows your plan and checks changes automatically.</p>
+            <div id="clientsList" class="stack"></div>
+            <div class="row between hook-row">
+              <div>
+                <strong>Git commit safety check</strong>
+                <div id="hookStatusText" class="muted small">Checking hook status...</div>
+              </div>
+              <button id="toggleHookBtn" type="button" class="btn secondary">Enable commit check</button>
+            </div>
+            <details>
+              <summary>Copy config for Antigravity, Codex, or other tools</summary>
+              <pre id="genericSnippet" class="code-box"></pre>
+            </details>
+            <div>
+              <div class="row between">
+                <strong>Starter prompt for any AI chat</strong>
+                <button id="copyStarterBtn" type="button" class="btn secondary small-btn">Copy starter prompt</button>
+              </div>
+              <pre id="starterPromptBox" class="code-box"></pre>
+            </div>
+          </div>
+        </div>
+      </div>
     </section>
   </main>
 
