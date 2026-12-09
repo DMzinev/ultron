@@ -1,5 +1,6 @@
 //! Control Room REST route handlers backed by `SqliteStore`, `SystemGraph`, and `ultron-harness`.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -665,6 +666,8 @@ fn build_agent_prompt(step: &PlanStep, vision: &VisionDoc) -> String {
             _ => None,
         })
         .chain(step.forbidden_files.iter().cloned())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
         .collect();
     let verify_line = step
         .verify_cmd
@@ -941,19 +944,19 @@ pub async fn get_integrations(State(state): State<Arc<WebAppState>>) -> Result<J
         (
             "cursor",
             "Cursor",
-            state.repo_root.join(".cursor/mcp.json"),
+            state.repo_root.join(".cursor").join("mcp.json"),
             false,
         ),
         (
             "windsurf",
             "Windsurf",
-            state.repo_root.join(".windsurf/mcp.json"),
+            state.repo_root.join(".windsurf").join("mcp.json"),
             false,
         ),
         (
             "vscode",
             "VS Code",
-            state.repo_root.join(".vscode/mcp.json"),
+            state.repo_root.join(".vscode").join("mcp.json"),
             false,
         ),
     ]
