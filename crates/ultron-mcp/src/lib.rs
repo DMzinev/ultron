@@ -13,7 +13,7 @@ use std::time::SystemTime;
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use ultron_core::{Language, PosixPath, SystemGraph};
+use ultron_core::{normalize_repo_root, Language, PosixPath, SystemGraph};
 use ultron_parser::{parse_source, refresh_graph_files, scan_supported_files, CrossFileResolver};
 
 pub use error::{McpError, Result};
@@ -219,26 +219,6 @@ pub fn repo_id_for_root(repo_root: &Path) -> String {
         trimmed.to_string()
     };
     sha256_hex(key.as_bytes())
-}
-
-fn normalize_repo_root(path: &Path) -> PathBuf {
-    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    strip_windows_verbatim(canonical)
-}
-
-#[cfg(windows)]
-fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
-    let s = path.to_string_lossy();
-    if let Some(rest) = s.strip_prefix(r"\\?\") {
-        PathBuf::from(rest)
-    } else {
-        path
-    }
-}
-
-#[cfg(not(windows))]
-fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
-    path
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {

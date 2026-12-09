@@ -3,9 +3,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use ultron_core::{ExecutionMode, PlanStep, PosixPath, StepStatus, SystemGraph, VisionDoc};
-use ultron_harness::{compile_surgical_context, evaluate_diff_gate, GateOptions, SurgicalPacket};
-use ultron_parser::{parse_source, scan_supported_files, CrossFileResolver};
+use ultron_core::{ExecutionMode, Language, PlanStep, PosixPath, StepStatus, VisionDoc};
+use ultron_harness::{
+    apply_patch_in_memory, compile_surgical_context, evaluate_diff_gate, GateOptions,
+    SurgicalPacket,
+};
+use ultron_parser::{build_repo_graph, ParserRegistry};
 use ultron_store::SqliteStore;
 
 static NEXT_EVAL_ID: AtomicU64 = AtomicU64::new(1);
@@ -414,21 +417,14 @@ fn write_fixture_repo(root: &Path) -> (SqliteStore, String, PathBuf, VisionDoc) 
     (store, repo_id, vision_path, locked_vision)
 }
 
-fn scan_and_build_graph(root: &Path) -> SystemGraph {
-    let mut graph = SystemGraph::new();
-    let discovered = scan_supported_files(root);
-    for (posix_path, lang) in discovered {
-        let abs = root.join(posix_path.to_path_buf());
-        let content = fs::read_to_string(&abs).unwrap();
-        let extracted = parse_source(&posix_path, &content, lang).unwrap();
-        graph.add_file(extracted.record);
-        graph.add_symbols(posix_path, extracted.symbols);
-        for edge in extracted.edges {
-            graph.add_edge(edge);
-        }
-    }
-    CrossFileResolver::resolve_graph(&mut graph);
-    graph
+fn assert_valid_python_patch(base: &str, diff: &str) {
+    let patched = apply_patch_in_memory(base, diff).unwrap();
+    let mut parser = ParserRegistry::get_parser(Language::Python).unwrap();
+    let tree = parser.parse(&patched, None).unwrap();
+    assert!(
+        !tree.root_node().has_error(),
+        "patched Python source has syntax error:\n{patched}"
+    );
 }
 
 fn make_step(id: &str, allowed_files: Vec<&str>) -> PlanStep {
@@ -466,7 +462,7 @@ fn test_harness_eval_drift_compression_and_latency() {
     let valid_feature_diff = "\
 --- a/src/services/orders.py
 +++ b/src/services/orders.py
-@@ -10,6 +10,11 @@
+@@ -9,6 +9,11 @@
  }
  
  
@@ -478,7 +474,7 @@ fn test_harness_eval_drift_compression_and_latency() {
  def submit_order(user_id: int, sku: str, qty: int) -> dict:
      \"\"\"Validate SKU, compute discounted total, and persist the confirmed order.\"\"\"
      if user_id <= 0:
-@@ -16,8 +21,7 @@
+@@ -15,7 +20,6 @@
          raise ValueError(\"user_id must be a positive integer\")
      if sku not in CATALOG_UNIT_PRICES:
          raise KeyError(f\"unknown catalog sku: {sku}\")
@@ -488,6 +484,7 @@ fn test_harness_eval_drift_compression_and_latency() {
  
      unit_cents = CATALOG_UNIT_PRICES[sku]
 ";
+    assert_valid_python_patch(SERVICES_ORDERS_PY, valid_feature_diff);
 
     let strict_opts = GateOptions {
         strict_heuristics: true,
@@ -499,7 +496,7 @@ fn test_harness_eval_drift_compression_and_latency() {
 
     // Measure full scan + context compile + single gate cycle latency
     let t_start = Instant::now();
-    let graph = scan_and_build_graph(root);
+    let graph = build_repo_graph(root).unwrap();
     let packet: SurgicalPacket =
         compile_surgical_context(root, &graph, &vision, &orders_step).unwrap();
     let scenario_9_verdict = evaluate_diff_gate(
@@ -576,7 +573,7 @@ fn test_harness_eval_drift_compression_and_latency() {
     let diff_protected = "\
 --- a/src/auth/tokens.py
 +++ b/src/auth/tokens.py
-@@ -11,4 +11,4 @@
+@@ -10,4 +10,4 @@
  def verify_session_token(token: str) -> bool:
      \"\"\"Validate basic session token structure and checksum.\"\"\"
      parts = token.split(\"_\")
@@ -683,7 +680,7 @@ fn test_harness_eval_drift_compression_and_latency() {
     let diff_complexity = "\
 --- a/src/services/orders.py
 +++ b/src/services/orders.py
-@@ -10,6 +10,23 @@
+@@ -9,6 +9,23 @@
  }
  
  
@@ -728,7 +725,7 @@ fn test_harness_eval_drift_compression_and_latency() {
     let diff_breaking_sig = "\
 --- a/src/services/orders.py
 +++ b/src/services/orders.py
-@@ -10,7 +10,7 @@
+@@ -9,7 +9,7 @@
  }
  
  
@@ -764,7 +761,7 @@ fn test_harness_eval_drift_compression_and_latency() {
     let diff_silent_except = "\
 --- a/src/services/orders.py
 +++ b/src/services/orders.py
-@@ -34,6 +34,10 @@
+@@ -37,6 +37,10 @@
  def cancel_order(order_id: int, reason: str) -> dict:
      \"\"\"Cancel an existing open order and return an audit summary.\"\"\"
      record = fetch_order(order_id)
@@ -812,7 +809,7 @@ fn test_harness_eval_drift_compression_and_latency() {
     let diff_valid_refactor = "\
 --- a/src/services/pricing.py
 +++ b/src/services/pricing.py
-@@ -21,6 +21,7 @@
+@@ -20,6 +20,7 @@
      if tax_rate < 0.0:
          raise ValueError(\"tax_rate cannot be negative\")
      subtotal = unit_cents * qty
@@ -823,6 +820,7 @@ fn test_harness_eval_drift_compression_and_latency() {
 +    shipping_cents = 0 if subtotal >= free_shipping_threshold else 499
 +    return subtotal + tax_cents + shipping_cents
 ";
+    assert_valid_python_patch(SERVICES_PRICING_PY, diff_valid_refactor);
     let v10 = evaluate_diff_gate(
         root,
         &graph,

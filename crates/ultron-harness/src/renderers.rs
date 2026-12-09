@@ -15,7 +15,8 @@ pub enum PacketFormat {
     Json,
 }
 
-fn format_rule(rule: &StructuralRule) -> String {
+/// Format a `StructuralRule` into its canonical single-line human-readable representation.
+pub fn format_structural_rule(rule: &StructuralRule) -> String {
     match rule {
         StructuralRule::ProtectedPath(p) => format!("protected: {p}"),
         StructuralRule::ForbidImport { from, to } => format!("forbid_import: {from} -> {to}"),
@@ -72,7 +73,11 @@ fn render_markdown(packet: &SurgicalPacket) -> String {
 
     push_md_list(&mut out, "Non-Goals", &packet.non_goals);
 
-    let rules: Vec<String> = packet.structural_rules.iter().map(format_rule).collect();
+    let rules: Vec<String> = packet
+        .structural_rules
+        .iter()
+        .map(format_structural_rule)
+        .collect();
     push_md_list(&mut out, "Structural Rules", &rules);
 
     if !packet.allowed_files.is_empty()
@@ -127,7 +132,11 @@ fn render_claude_xml(packet: &SurgicalPacket) -> String {
     }
     push_xml_list(&mut out, "non_goals", "item", &packet.non_goals);
 
-    let rules: Vec<String> = packet.structural_rules.iter().map(format_rule).collect();
+    let rules: Vec<String> = packet
+        .structural_rules
+        .iter()
+        .map(format_structural_rule)
+        .collect();
     push_xml_list(&mut out, "structural_rules", "rule", &rules);
     push_xml_list(&mut out, "allowed_files", "path", &packet.allowed_files);
     push_xml_list(&mut out, "forbidden_files", "path", &packet.forbidden_files);

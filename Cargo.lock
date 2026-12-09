@@ -2100,7 +2100,6 @@ dependencies = [
  "serde_json",
  "thiserror 1.0.69",
  "tokio",
- "tracing",
  "ultron-core",
  "ultron-harness",
  "ultron-mcp",

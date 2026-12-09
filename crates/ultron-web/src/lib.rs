@@ -4,7 +4,7 @@ pub mod assets;
 pub mod routes;
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::http::StatusCode;
@@ -14,10 +14,10 @@ use axum::{Json, Router};
 use serde_json::json;
 use thiserror::Error;
 use tokio::sync::{Mutex, RwLock};
-use ultron_core::SystemGraph;
+use ultron_core::{normalize_repo_root, SystemGraph};
 use ultron_harness::HarnessError;
 use ultron_mcp::repo_id_for_root;
-use ultron_parser::{parse_source, scan_supported_files, CrossFileResolver};
+use ultron_parser::build_repo_graph;
 use ultron_store::{SqliteStore, StoreError};
 
 #[derive(Debug, Error)]
@@ -113,7 +113,9 @@ impl WebAppState {
             let _ = store.sync_and_verify_vision(&repo_id, &vp);
         }
 
-        let graph = Arc::new(RwLock::new(build_graph(&repo_root)));
+        let graph = Arc::new(RwLock::new(
+            build_repo_graph(&repo_root).unwrap_or_default(),
+        ));
         Ok(Self {
             repo_root,
             repo_id,
@@ -129,7 +131,7 @@ impl WebAppState {
 
     pub(crate) async fn refresh_graph(&self) {
         let root = self.repo_root.clone();
-        if let Ok(fresh) = tokio::task::spawn_blocking(move || build_graph(&root)).await {
+        if let Ok(Ok(fresh)) = tokio::task::spawn_blocking(move || build_repo_graph(&root)).await {
             let mut guard = self.graph.write().await;
             *guard = fresh;
         }
@@ -171,42 +173,4 @@ pub async fn serve_listener(
     state: Arc<WebAppState>,
 ) -> std::io::Result<()> {
     axum::serve(listener, create_router(state)).await
-}
-
-fn build_graph(root: &Path) -> SystemGraph {
-    let mut graph = SystemGraph::new();
-    for (posix_path, lang) in scan_supported_files(root) {
-        let abs = root.join(posix_path.to_path_buf());
-        if let Ok(content) = fs::read_to_string(&abs) {
-            if let Ok(extracted) = parse_source(&posix_path, &content, lang) {
-                graph.add_file(extracted.record);
-                graph.add_symbols(posix_path, extracted.symbols);
-                for edge in extracted.edges {
-                    graph.add_edge(edge);
-                }
-            }
-        }
-    }
-    CrossFileResolver::resolve_graph(&mut graph);
-    graph
-}
-
-fn normalize_repo_root(path: &Path) -> PathBuf {
-    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    strip_windows_verbatim(canonical)
-}
-
-#[cfg(windows)]
-fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
-    let s = path.to_string_lossy();
-    if let Some(rest) = s.strip_prefix(r"\\?\") {
-        PathBuf::from(rest)
-    } else {
-        path
-    }
-}
-
-#[cfg(not(windows))]
-fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
-    path
 }

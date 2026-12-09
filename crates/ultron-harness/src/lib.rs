@@ -26,6 +26,6 @@ pub use gate::{evaluate_diff_gate, GateOptions};
 pub use hook::{
     install_pre_commit_hook, pre_commit_hook_status, uninstall_pre_commit_hook, HookStatus,
 };
-pub use renderers::{render_packet, PacketFormat};
+pub use renderers::{format_structural_rule, render_packet, PacketFormat};
 pub use runner::{execute_runner, RunnerOutcome, RunnerRequest};
-pub use worktree::{StepWorktree, WorktreeManager};
+pub use worktree::{ensure_ultron_git_exclude, StepWorktree, WorktreeManager};

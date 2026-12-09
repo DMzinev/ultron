@@ -12,8 +12,9 @@ use commands::{
     handle_abort, handle_approve, handle_blast_radius, handle_connect, handle_context, handle_gate,
     handle_hook, handle_init, handle_mcp, handle_plan_add, handle_plan_approve, handle_plan_list,
     handle_plan_show, handle_rollback, handle_run, handle_scan, handle_status, handle_ui,
-    handle_vision, normalize_root,
+    handle_vision,
 };
+use ultron_core::normalize_repo_root;
 
 #[derive(Parser)]
 #[command(
@@ -275,7 +276,7 @@ fn main() -> Result<()> {
         .path
         .clone()
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    let root = normalize_root(&raw_root);
+    let root = normalize_repo_root(&raw_root);
 
     match cli.command {
         Some(Commands::Mcp) => {
@@ -340,7 +341,7 @@ fn main() -> Result<()> {
                 } => handle_connect(&root, &client, global, sync_instructions)?,
                 Commands::Status { json } => handle_status(&root, json)?,
                 Commands::Scan { target, format } => {
-                    let scan_root = target.map(|p| normalize_root(&p)).unwrap_or(root);
+                    let scan_root = target.map(|p| normalize_repo_root(&p)).unwrap_or(root);
                     handle_scan(&scan_root, &format)?;
                 }
                 Commands::BlastRadius { target } => handle_blast_radius(&root, &target)?,
@@ -369,10 +370,10 @@ fn init_default_logging() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commands::{build_graph, to_relative_posix};
+    use commands::to_relative_posix;
     use std::path::Path;
     use ultron_core::{Language, PosixPath, SystemGraph};
-    use ultron_parser::{parse_source, CrossFileResolver};
+    use ultron_parser::{build_repo_graph, parse_source, CrossFileResolver};
 
     #[test]
     fn test_to_relative_posix_windows_and_unix() {
@@ -401,7 +402,7 @@ mod tests {
         assert!(Cli::try_parse_from(["ultron", "abort"]).is_ok());
         assert!(Cli::try_parse_from(["ultron", "status", "--json"]).is_ok());
         assert!(Cli::try_parse_from(["ultron", "ui", "--port", "8080", "--no-open"]).is_ok());
-        let _ = build_graph;
+        let _ = build_repo_graph;
     }
 
     #[test]

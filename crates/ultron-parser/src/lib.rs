@@ -30,6 +30,26 @@ pub struct ExtractedFile {
     pub edges: Vec<DependencyEdge>,
 }
 
+/// Scan all supported files under `root`, parse AST facts, and resolve cross-file edges.
+pub fn build_repo_graph(root: &Path) -> Result<SystemGraph> {
+    let mut graph = SystemGraph::new();
+    for (posix_path, lang) in scan_supported_files(root) {
+        let abs_path = root.join(posix_path.to_path_buf());
+        let Ok(content) = std::fs::read_to_string(&abs_path) else {
+            continue;
+        };
+        if let Ok(extracted) = parse_source(&posix_path, &content, lang) {
+            graph.add_file(extracted.record);
+            graph.add_symbols(posix_path, extracted.symbols);
+            for edge in extracted.edges {
+                graph.add_edge(edge);
+            }
+        }
+    }
+    CrossFileResolver::resolve_graph(&mut graph);
+    Ok(graph)
+}
+
 /// Incrementally refresh changed (or deleted) files in an existing `SystemGraph` without
 /// duplicating symbols or edges, then re-run cross-file resolution.
 pub fn refresh_graph_files(

@@ -174,7 +174,7 @@ args = ["mcp"]
 
 ## Architecture Overview
 
-Ultron v2 is a pure-Rust Cargo workspace organized into six focused crates:
+Ultron v2 is a pure-Rust Cargo workspace organized into seven focused crates:
 
 - **`ultron-core`**: Pure domain models (`SystemGraph`, `PosixPath`, `VisionDoc`, `PlanStep`, `GateVerdict`, `TelemetryEvent`), Tarjan SCC cycle detection (`detect_cycles`, `would_create_cycle`), blast-radius traversal, and architectural health scoring.
 - **`ultron-parser`**: Multi-language Tree-sitter AST extractor (Rust, Python, TypeScript/JavaScript, Go, Java, C, C++, SQL) with structured parameter/return signatures, cyclomatic complexity, and cross-file import resolution.

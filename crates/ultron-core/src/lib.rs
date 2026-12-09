@@ -11,7 +11,7 @@ pub use graph::{
     calculate_blast_radius, detect_cycles, scan_anti_patterns, topological_order,
     would_create_cycle, AntiPattern, BlastRadiusResult, SystemGraph,
 };
-pub use ids::{NodeId, PosixPath, RunId, SymbolId};
+pub use ids::{normalize_repo_root, strip_windows_verbatim, NodeId, PosixPath, RunId, SymbolId};
 pub use models::{
     ComplexityMetrics, DependencyEdge, EdgeKind, ExecutionMode, FileCategory, FileRecord,
     GateVerdict, Language, Parameter, PlanStep, RiskLevel, RiskProfile, Signature, StepStatus,

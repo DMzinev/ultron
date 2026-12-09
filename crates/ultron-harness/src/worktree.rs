@@ -79,12 +79,11 @@ fn step_branch_and_path(repo_root: &Path, step_id: &str) -> Result<(String, Path
     Ok((branch, path))
 }
 
-fn ensure_ultron_git_exclude(repo_root: &Path) {
-    let Ok(out) = run_git(repo_root, &["rev-parse", "--git-path", "info/exclude"]) else {
-        return;
-    };
+/// Ensure `.ultron/` is listed in `.git/info/exclude` when running inside a git repository.
+pub fn ensure_ultron_git_exclude(repo_root: &Path) -> Result<()> {
+    let out = run_git(repo_root, &["rev-parse", "--git-path", "info/exclude"])?;
     if !out.status.success() {
-        return;
+        return Ok(());
     }
     let rel = String::from_utf8_lossy(&out.stdout).trim().to_string();
     let exclude_path = if Path::new(&rel).is_absolute() {
@@ -103,9 +102,10 @@ fn ensure_ultron_git_exclude(repo_root: &Path) {
             } else {
                 format!("{trimmed}\n.ultron/\n")
             };
-            let _ = std::fs::write(&exclude_path, updated);
+            std::fs::write(&exclude_path, updated)?;
         }
     }
+    Ok(())
 }
 
 fn branch_exists(repo_root: &Path, branch: &str) -> Result<bool> {
@@ -155,7 +155,7 @@ impl WorktreeManager {
         ensure_head_exists(&self.repo_root)?;
 
         let (branch, path) = step_branch_and_path(&self.repo_root, step_id)?;
-        ensure_ultron_git_exclude(&self.repo_root);
+        let _ = ensure_ultron_git_exclude(&self.repo_root);
 
         if path.exists() {
             let valid_wt = run_git(&path, &["rev-parse", "--is-inside-work-tree"]).is_ok_and(|o| {
@@ -321,7 +321,7 @@ impl WorktreeManager {
         // Persist any uncommitted tracked/untracked worktree edits (excluding .ultron/) onto the step branch
         // before squash-merging into the main branch.
         if wt_path.exists() {
-            ensure_ultron_git_exclude(&self.repo_root);
+            let _ = ensure_ultron_git_exclude(&self.repo_root);
             let add_out = run_git(&wt_path, &["add", "-A"])?;
             if !add_out.status.success() {
                 let stderr = String::from_utf8_lossy(&add_out.stderr);

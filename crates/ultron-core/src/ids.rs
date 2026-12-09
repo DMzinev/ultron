@@ -110,3 +110,26 @@ impl fmt::Display for RunId {
         write!(f, "{}", self.0)
     }
 }
+
+/// Canonicalize a repository root path and strip any Windows `\\?\` verbatim prefix.
+pub fn normalize_repo_root(path: &Path) -> PathBuf {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    strip_windows_verbatim(canonical)
+}
+
+/// Strip the Windows `\\?\` verbatim path prefix when present.
+#[cfg(windows)]
+pub fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path
+    }
+}
+
+/// Strip the Windows `\\?\` verbatim path prefix when present (no-op on non-Windows).
+#[cfg(not(windows))]
+pub fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
+    path
+}

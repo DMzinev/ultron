@@ -26,7 +26,6 @@ toml = "0.8"
 # Async & Concurrency
 tokio = { version = "1.38", features = ["full"] }
 rayon = "1.10"
-futures = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 axum = { version = "0.7", features = ["macros"] }
 rust-embed = "8.4"
@@ -64,8 +63,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 sha2 = "0.10"
 uuid = { version = "1.8", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
-similar = { version = "2.5", features = ["inline"] }
-walkdir = "2.5"
 
 [profile.release]
 opt-level = 3

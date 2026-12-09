@@ -9,63 +9,25 @@ use anyhow::{bail, Context, Result};
 use colored::Colorize;
 use ultron_core::{
     calculate_health_score, detect_cycles, scan_anti_patterns, ExecutionMode, GateVerdict,
-    GraphQuery, PlanStep, PosixPath, RunId, StepStatus, StructuralRule, SystemGraph,
-    TelemetryEvent, VisionDoc,
+    GraphQuery, PlanStep, PosixPath, RunId, StepStatus, StructuralRule, TelemetryEvent, VisionDoc,
 };
 use ultron_harness::{
-    compile_surgical_context, detect_verify_command, evaluate_diff_gate, install_pre_commit_hook,
-    pre_commit_hook_status, render_packet, uninstall_pre_commit_hook, GateOptions, HarnessConfig,
-    HookStatus, PacketFormat, RunnerRequest, WorktreeManager,
+    compile_surgical_context, detect_verify_command, ensure_ultron_git_exclude, evaluate_diff_gate,
+    format_structural_rule, install_pre_commit_hook, pre_commit_hook_status, render_packet,
+    uninstall_pre_commit_hook, GateOptions, HarnessConfig, HookStatus, PacketFormat, RunnerRequest,
+    WorktreeManager,
 };
 use ultron_mcp::{repo_id_for_root, McpInstaller, McpServerState};
-use ultron_parser::{parse_source, scan_supported_files, CrossFileResolver};
+use ultron_parser::build_repo_graph;
 use ultron_store::{NewStep, SqliteStore};
 
 use crate::{RuleAction, VisionAction};
 
 const BUILTIN_CLI_RUNNERS: &[&str] = &["claude", "codex", "aider", "gemini"];
 
-pub fn normalize_root(path: &Path) -> PathBuf {
-    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    strip_windows_verbatim(canonical)
-}
-
-#[cfg(windows)]
-fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
-    let s = path.to_string_lossy();
-    if let Some(rest) = s.strip_prefix(r"\\?\") {
-        PathBuf::from(rest)
-    } else {
-        path
-    }
-}
-
-#[cfg(not(windows))]
-fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
-    path
-}
-
 pub fn to_relative_posix(root: &Path, target: &Path) -> PosixPath {
     let rel = target.strip_prefix(root).unwrap_or(target);
     PosixPath::from_path(rel)
-}
-
-pub fn build_graph(root: &Path) -> Result<SystemGraph> {
-    let mut graph = SystemGraph::new();
-    for (posix_path, lang) in scan_supported_files(root) {
-        let abs_path = root.join(posix_path.to_path_buf());
-        if let Ok(content) = fs::read_to_string(&abs_path) {
-            if let Ok(extracted) = parse_source(&posix_path, &content, lang) {
-                graph.add_file(extracted.record);
-                graph.add_symbols(posix_path, extracted.symbols);
-                for edge in extracted.edges {
-                    graph.add_edge(edge);
-                }
-            }
-        }
-    }
-    CrossFileResolver::resolve_graph(&mut graph);
-    Ok(graph)
 }
 
 fn open_store(root: &Path) -> Result<(SqliteStore, String)> {
@@ -100,41 +62,8 @@ fn find_repo_step(store: &SqliteStore, repo_id: &str, step_id: &str) -> Result<P
         .ok_or_else(|| anyhow::anyhow!("Step '{step_id}' not found in repository"))
 }
 
-fn ensure_ultron_git_exclude(root: &Path) {
-    let Ok(out) = Command::new("git")
-        .current_dir(root)
-        .args(["rev-parse", "--git-path", "info/exclude"])
-        .output()
-    else {
-        return;
-    };
-    if !out.status.success() {
-        return;
-    }
-    let rel = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let exclude_path = if Path::new(&rel).is_absolute() {
-        PathBuf::from(rel)
-    } else {
-        root.join(rel)
-    };
-    if let Ok(content) = fs::read_to_string(&exclude_path) {
-        if !content
-            .lines()
-            .any(|l| l.trim() == ".ultron/" || l.trim() == ".ultron")
-        {
-            let trimmed = content.trim_end();
-            let updated = if trimmed.is_empty() {
-                ".ultron/\n".to_string()
-            } else {
-                format!("{trimmed}\n.ultron/\n")
-            };
-            let _ = fs::write(&exclude_path, updated);
-        }
-    }
-}
-
 pub fn handle_init(root: &Path) -> Result<()> {
-    let graph = build_graph(root)?;
+    let graph = build_repo_graph(root)?;
     let anti_patterns = scan_anti_patterns(&graph);
     let health_score = calculate_health_score(&graph, &anti_patterns);
 
@@ -146,7 +75,7 @@ pub fn handle_init(root: &Path) -> Result<()> {
         health_score,
         &graph,
     )?;
-    ensure_ultron_git_exclude(root);
+    let _ = ensure_ultron_git_exclude(root);
 
     let vp = vision_file_path(root);
     let created_vision = if !vp.is_file() {
@@ -227,7 +156,7 @@ pub fn handle_vision(root: &Path, action: Option<VisionAction>) -> Result<()> {
             if !doc.rules.is_empty() {
                 println!("Rules         :");
                 for rule in &doc.rules {
-                    println!("  - {}", format_rule(rule));
+                    println!("  - {}", format_structural_rule(rule));
                 }
             }
         }
@@ -269,20 +198,12 @@ pub fn handle_vision(root: &Path, action: Option<VisionAction>) -> Result<()> {
             println!(
                 "{} {} (hash: {})",
                 "Added structural rule:".green().bold(),
-                format_rule(&new_rule),
+                format_structural_rule(&new_rule),
                 saved.content_hash
             );
         }
     }
     Ok(())
-}
-
-fn format_rule(rule: &StructuralRule) -> String {
-    match rule {
-        StructuralRule::ProtectedPath(p) => format!("protected: {p}"),
-        StructuralRule::ForbidImport { from, to } => format!("forbid_import: {from} -> {to}"),
-        StructuralRule::MaxComplexity(max) => format!("max_complexity: {max}"),
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -487,7 +408,7 @@ pub fn handle_context(
     }
 
     let vision = load_vision_or_empty(root, &store, &repo_id)?;
-    let graph = build_graph(root)?;
+    let graph = build_repo_graph(root)?;
     let packet = compile_surgical_context(root, &graph, &vision, &step)?;
 
     if is_step {
@@ -557,7 +478,7 @@ pub fn handle_run(
 
     let cfg = HarnessConfig::load(root)?;
     let runner = runner_arg.unwrap_or_else(|| cfg.default_runner.clone());
-    let graph = build_graph(root)?;
+    let graph = build_repo_graph(root)?;
     let packet = compile_surgical_context(root, &graph, &vision, &step)?;
 
     if runner == "packet" {
@@ -751,7 +672,7 @@ pub fn handle_gate(
         let (store, repo_id) = open_store(root)?;
         let vision = require_vision(root, &store, &repo_id)?;
         let cfg = HarnessConfig::load(root)?;
-        let graph = build_graph(root)?;
+        let graph = build_repo_graph(root)?;
         let strict_heuristics = strict || cfg.strict_heuristics;
 
         let (diff_root, step, should_persist, diff_text, opts) = if staged {
@@ -856,7 +777,7 @@ pub fn handle_gate(
     }
 
     // Fallback architectural health/cycle gate
-    let graph = build_graph(root)?;
+    let graph = build_repo_graph(root)?;
     let anti_patterns = scan_anti_patterns(&graph);
     let health_score = calculate_health_score(&graph, &anti_patterns);
     let cycles = detect_cycles(&graph);
@@ -1213,7 +1134,7 @@ pub fn handle_status(root: &Path, json: bool) -> Result<()> {
 
 pub fn handle_scan(root: &Path, format: &str) -> Result<()> {
     let start = std::time::Instant::now();
-    let graph = build_graph(root)?;
+    let graph = build_repo_graph(root)?;
     let elapsed = start.elapsed();
 
     let anti_patterns = scan_anti_patterns(&graph);
@@ -1306,7 +1227,7 @@ pub fn handle_scan(root: &Path, format: &str) -> Result<()> {
 }
 
 pub fn handle_blast_radius(root: &Path, target_file: &str) -> Result<()> {
-    let graph = build_graph(root)?;
+    let graph = build_repo_graph(root)?;
     let posix_target = to_relative_posix(root, Path::new(target_file));
 
     if !graph.files.contains_key(&posix_target) {
