@@ -193,7 +193,10 @@ pub fn extract_file_patch(diff_text: &str, target: &PosixPath) -> Option<String>
             && line.starts_with("--- ")
             && next_line.is_some_and(|n| n.starts_with("+++ "));
 
-        if (line.starts_with("diff --git ") && !current.is_empty()) || starts_new_raw_file {
+        if (line.starts_with("diff --git ") && !current.is_empty())
+            || (line.starts_with("Binary files ") && !current.is_empty())
+            || starts_new_raw_file
+        {
             sections.push(std::mem::take(&mut current));
             current_has_plus_header = false;
         }

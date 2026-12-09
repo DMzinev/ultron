@@ -42,7 +42,7 @@ impl Default for GateOptions {
     }
 }
 
-fn is_supported_ast_language(lang: Language) -> bool {
+pub(crate) fn is_supported_ast_language(lang: Language) -> bool {
     matches!(
         lang,
         Language::Rust
@@ -389,20 +389,23 @@ fn check_boundaries(
     }
 }
 
+pub(crate) fn load_head_file_content(repo_root: &Path, file: &PosixPath) -> Option<String> {
+    let out =
+        crate::worktree::run_git(repo_root, &["show", &format!("HEAD:{}", file.as_str())]).ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 fn load_base_symbols_for_applied_diff(
     repo_root: &Path,
     graph: &SystemGraph,
     file: &PosixPath,
     lang: Language,
 ) -> Vec<SymbolRecord> {
-    if let Ok(out) =
-        crate::worktree::run_git(repo_root, &["show", &format!("HEAD:{}", file.as_str())])
-    {
-        if out.status.success() {
-            let base_src = String::from_utf8_lossy(&out.stdout);
-            if let Ok(extracted) = parse_source(file, &base_src, lang) {
-                return extracted.symbols;
-            }
+    if let Some(base_src) = load_head_file_content(repo_root, file) {
+        if let Ok(extracted) = parse_source(file, &base_src, lang) {
+            return extracted.symbols;
         }
     }
 

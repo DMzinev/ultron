@@ -1,0 +1,366 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use ultron_core::{
+    DependencyEdge, EdgeKind, ExecutionMode, GateVerdict, Language, PlanStep, PosixPath,
+    StepStatus, StructuralRule, SystemGraph, VisionDoc,
+};
+use ultron_harness::{
+    humanize_gate_verdict, propose_steps_from_goal, summarize_codebase, summarize_diff_changes,
+};
+use ultron_parser::{parse_source, CrossFileResolver};
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("ultron-human-{prefix}-{}-{id}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn index_files(root: &Path, files: &[(&str, Language, &str)]) -> SystemGraph {
+    let mut graph = SystemGraph::new();
+    for (rel, lang, content) in files {
+        let abs = root.join(rel);
+        if let Some(parent) = abs.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&abs, content).unwrap();
+        let path = PosixPath::new(rel);
+        let extracted = parse_source(&path, content, *lang).unwrap();
+        graph.add_file(extracted.record);
+        graph.add_symbols(path, extracted.symbols);
+        for edge in extracted.edges {
+            graph.add_edge(edge);
+        }
+    }
+    CrossFileResolver::resolve_graph(&mut graph);
+    graph
+}
+
+fn sample_vision(rules: Vec<StructuralRule>) -> VisionDoc {
+    VisionDoc {
+        summary: "Keep core business logic clean and protected.".into(),
+        goals: vec!["Safe incremental edits".into()],
+        non_goals: vec!["Unplanned rewrites".into()],
+        decisions: vec!["Review every change".into()],
+        rules,
+        locked: true,
+        dirty: false,
+        content_hash: "abc".into(),
+    }
+}
+
+fn sample_step() -> PlanStep {
+    PlanStep {
+        id: "step-1".into(),
+        seq: 1,
+        title: "Add discount helper".into(),
+        intent: "Add discount calculation".into(),
+        allowed_files: vec!["src/pricing.py".into()],
+        forbidden_files: vec!["src/auth.py".into()],
+        acceptance_criteria: vec!["tests pass".into()],
+        verify_cmd: Some("pytest".into()),
+        token_budget: 0,
+        status: StepStatus::Gated,
+        execution_mode: ExecutionMode::Worktree,
+        worktree_branch: None,
+        worktree_path: None,
+        runner_pid: None,
+        started_at: None,
+        last_gate: None,
+        created_at: String::new(),
+        updated_at: String::new(),
+    }
+}
+
+#[test]
+fn test_summarize_codebase_groups_areas_marks_protected_and_explains_cycles() {
+    let dir = TempDir::new("overview");
+    let mut graph = index_files(
+        dir.path(),
+        &[
+            (
+                "src/auth/login.py",
+                Language::Python,
+                "def authenticate(user: str) -> bool:\n    return bool(user)\n",
+            ),
+            (
+                "src/billing/pricing.py",
+                Language::Python,
+                "from src.auth.login import authenticate\ndef total(price: float) -> float:\n    return price\n",
+            ),
+            (
+                "src/api/routes.py",
+                Language::Python,
+                "from src.auth.login import authenticate\ndef route():\n    return authenticate('a')\n",
+            ),
+        ],
+    );
+    // Add an explicit cycle between pricing.py and routes.py
+    graph.add_edge(DependencyEdge::new(
+        PosixPath::new("src/billing/pricing.py"),
+        PosixPath::new("src/api/routes.py"),
+        EdgeKind::Imports,
+    ));
+    graph.add_edge(DependencyEdge::new(
+        PosixPath::new("src/api/routes.py"),
+        PosixPath::new("src/billing/pricing.py"),
+        EdgeKind::Imports,
+    ));
+
+    let vision = sample_vision(vec![StructuralRule::ProtectedPath("src/auth/**".into())]);
+    let overview = summarize_codebase(&graph, &vision);
+
+    assert_eq!(overview.total_files, 3);
+    assert!(overview.areas.len() >= 2);
+    let auth_card = overview
+        .files
+        .iter()
+        .find(|f| f.path == "src/auth/login.py")
+        .expect("auth file card missing");
+    assert!(auth_card.is_protected);
+    assert!(auth_card.caller_count >= 2);
+
+    assert!(
+        overview
+            .warnings
+            .iter()
+            .any(|w| w.title.to_ascii_lowercase().contains("circular")
+                && w.explanation.to_ascii_lowercase().contains("import")),
+        "expected plain-English circular loop warning, got: {:?}",
+        overview.warnings
+    );
+}
+
+#[test]
+fn test_summarize_diff_changes_handles_new_deleted_and_non_ast_files() {
+    let dir = TempDir::new("diff_summary");
+    let root = dir.path();
+
+    let pricing_old = "def base_price(x: float) -> float:\n    return x\n\ndef legacy_fee() -> float:\n    return 5.0\n";
+    let docs_old = "# Pricing Notes\nOld copy\n";
+    let removed_old = "def removed_fn() -> int:\n    return 1\n";
+
+    let graph = index_files(
+        root,
+        &[
+            ("src/pricing.py", Language::Python, pricing_old),
+            ("src/removed.py", Language::Python, removed_old),
+        ],
+    );
+    fs::write(root.join("README.md"), docs_old).unwrap();
+
+    let diff = "\
+diff --git a/src/pricing.py b/src/pricing.py
+--- a/src/pricing.py
++++ b/src/pricing.py
+@@ -1,5 +1,6 @@
+-def base_price(x: float) -> float:
+-    return x
++def base_price(x: float, tax: float = 0.0) -> float:
++    return x + tax
++
++def apply_discount(price: float, pct: float) -> float:
++    return price * (1.0 - pct)
+-
+-def legacy_fee() -> float:
+-    return 5.0
+diff --git a/src/new_helper.py b/src/new_helper.py
+new file mode 100644
+--- /dev/null
++++ b/src/new_helper.py
+@@ -0,0 +1,2 @@
++def round_cents(val: float) -> float:
++    return round(val, 2)
+diff --git a/src/removed.py b/src/removed.py
+deleted file mode 100644
+--- a/src/removed.py
++++ /dev/null
+@@ -1,2 +0,0 @@
+-def removed_fn() -> int:
+-    return 1
+diff --git a/README.md b/README.md
+--- a/README.md
++++ b/README.md
+@@ -1,2 +1,2 @@
+ # Pricing Notes
+-Old copy
++Updated copy
+Binary files a/logo.png and b/logo.png differ
+";
+
+    let summaries = summarize_diff_changes(root, &graph, diff, false);
+    assert_eq!(summaries.len(), 5);
+
+    let pricing = summaries
+        .iter()
+        .find(|s| s.path == "src/pricing.py")
+        .unwrap();
+    assert!(pricing.added_symbols.iter().any(|s| s == "apply_discount"));
+    assert!(pricing.modified_symbols.iter().any(|s| s == "base_price"));
+    assert!(pricing.removed_symbols.iter().any(|s| s == "legacy_fee"));
+    assert!(pricing.lines_added >= 4);
+
+    let new_file = summaries
+        .iter()
+        .find(|s| s.path == "src/new_helper.py")
+        .unwrap();
+    assert_eq!(new_file.status, "added");
+    assert!(new_file.added_symbols.iter().any(|s| s == "round_cents"));
+
+    let deleted = summaries
+        .iter()
+        .find(|s| s.path == "src/removed.py")
+        .unwrap();
+    assert_eq!(deleted.status, "removed");
+    assert!(deleted.lines_removed >= 2);
+
+    let readme = summaries.iter().find(|s| s.path == "README.md").unwrap();
+    assert!(!readme.headline.is_empty());
+
+    let bin = summaries.iter().find(|s| s.path == "logo.png").unwrap();
+    assert!(bin.headline.to_ascii_lowercase().contains("binary"));
+}
+
+#[test]
+fn test_propose_steps_handles_vague_goal_and_skips_protected_files() {
+    let dir = TempDir::new("propose");
+    let root = dir.path();
+    fs::write(root.join("pyproject.toml"), "[project]\nname='shop'\n").unwrap();
+
+    let graph = index_files(
+        root,
+        &[
+            (
+                "src/auth.py",
+                Language::Python,
+                "def login(user: str) -> bool:\n    return bool(user)\n",
+            ),
+            (
+                "src/pricing.py",
+                Language::Python,
+                "def calculate_discount(price: float) -> float:\n    return price * 0.9\n",
+            ),
+            (
+                "src/orders.py",
+                Language::Python,
+                "def submit_order() -> bool:\n    return True\n",
+            ),
+        ],
+    );
+
+    let vision = sample_vision(vec![StructuralRule::ProtectedPath("src/auth.py".into())]);
+    let steps = propose_steps_from_goal(
+        root,
+        &graph,
+        &vision,
+        "add discount calculation to pricing without breaking auth",
+    );
+
+    assert!(!steps.is_empty());
+    let first = &steps[0];
+    assert!(
+        first.allowed_files.iter().any(|f| f == "src/pricing.py"),
+        "expected src/pricing.py in allowed_files: {:?}",
+        first.allowed_files
+    );
+    assert!(
+        !first.allowed_files.iter().any(|f| f == "src/auth.py"),
+        "protected src/auth.py must never be allowed"
+    );
+    assert!(first.forbidden_files.iter().any(|f| f == "src/auth.py"));
+    assert_eq!(first.verify_cmd.as_deref(), Some("pytest"));
+    assert!(!first.rationale.trim().is_empty());
+
+    // Vague goal with zero filename matches still returns a sensible non-empty fallback step
+    let fallback = propose_steps_from_goal(root, &graph, &vision, "clean things up");
+    assert!(!fallback.is_empty());
+    assert!(!fallback[0].allowed_files.is_empty());
+    assert!(!fallback[0].allowed_files.iter().any(|f| f == "src/auth.py"));
+}
+
+#[test]
+fn test_humanize_gate_verdict_produces_four_plain_checks() {
+    let step = sample_step();
+
+    let clean_verdict = GateVerdict {
+        passed: true,
+        blocking_reasons: vec![],
+        warnings: vec![],
+        touched_files: vec![PosixPath::new("src/pricing.py")],
+        verify_exit_code: Some(0),
+        verify_output_tail: "4 passed".into(),
+        remediation_advice: String::new(),
+    };
+    let clean_checks = humanize_gate_verdict(&clean_verdict, &step);
+    assert_eq!(clean_checks.len(), 4);
+    assert!(clean_checks.iter().all(|c| c.passed));
+
+    let blocked_verdict = GateVerdict {
+        passed: false,
+        blocking_reasons: vec![
+            "Out-of-scope edit in 'src/other.py': not covered by allowed_files".into(),
+            "Protected path violation: 'src/auth.py' matches rule".into(),
+            "Verification command failed with exit code 1".into(),
+        ],
+        warnings: vec![],
+        touched_files: vec![
+            PosixPath::new("src/other.py"),
+            PosixPath::new("src/auth.py"),
+        ],
+        verify_exit_code: Some(1),
+        verify_output_tail: "AssertionError".into(),
+        remediation_advice: "Revert unauthorized edits".into(),
+    };
+    let blocked_checks = humanize_gate_verdict(&blocked_verdict, &step);
+    assert_eq!(blocked_checks.len(), 4);
+    assert!(
+        !blocked_checks
+            .iter()
+            .find(|c| c.id == "scope")
+            .unwrap()
+            .passed
+    );
+    assert!(
+        !blocked_checks
+            .iter()
+            .find(|c| c.id == "rules")
+            .unwrap()
+            .passed
+    );
+    assert!(
+        blocked_checks
+            .iter()
+            .find(|c| c.id == "dependencies")
+            .unwrap()
+            .passed
+    );
+    assert!(
+        !blocked_checks
+            .iter()
+            .find(|c| c.id == "tests")
+            .unwrap()
+            .passed
+    );
+}

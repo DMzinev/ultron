@@ -7,6 +7,7 @@ pub mod diff;
 pub mod error;
 pub mod gate;
 pub mod hook;
+pub mod human;
 pub mod renderers;
 pub mod runner;
 pub mod worktree;
@@ -25,6 +26,11 @@ pub use error::{HarnessError, Result};
 pub use gate::{evaluate_diff_gate, GateOptions};
 pub use hook::{
     install_pre_commit_hook, pre_commit_hook_status, uninstall_pre_commit_hook, HookStatus,
+};
+pub use human::{
+    humanize_gate_verdict, propose_steps_from_goal, summarize_codebase, summarize_diff_changes,
+    AreaSummary, CodebaseOverview, FileCard, FileChangeSummary, PlainCheck, PlainWarning,
+    ProposedStep,
 };
 pub use renderers::{format_structural_rule, render_packet, PacketFormat};
 pub use runner::{execute_runner, RunnerOutcome, RunnerRequest};
