@@ -9,14 +9,17 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use ultron_core::{
-    calculate_health_score, detect_cycles, scan_anti_patterns, ExecutionMode, PlanStep, StepStatus,
-    StructuralRule, TelemetryEvent, VisionDoc,
+    calculate_health_score, detect_cycles, scan_anti_patterns, ExecutionMode, PlanStep, PosixPath,
+    StepStatus, StructuralRule, TelemetryEvent, VisionDoc,
 };
 use ultron_harness::{
     compile_surgical_context, detect_verify_command, evaluate_diff_gate, execute_api_runner,
-    execute_runner, parse_unified_diff, render_packet, ApiRunnerConfig, GateOptions, HarnessConfig,
-    PacketFormat, RunnerRequest, WorktreeManager,
+    execute_runner, humanize_gate_verdict, install_pre_commit_hook, parse_unified_diff,
+    pre_commit_hook_status, propose_steps_from_goal, render_packet, summarize_codebase,
+    summarize_diff_changes, uninstall_pre_commit_hook, ApiRunnerConfig, GateOptions, HarnessConfig,
+    HookStatus, PacketFormat, RunnerRequest, WorktreeManager,
 };
+use ultron_mcp::McpInstaller;
 use ultron_store::NewStep;
 
 use crate::{Result, WebAppState, WebError};
@@ -69,6 +72,40 @@ pub struct GateStepRequest {
 #[derive(Debug, Deserialize, Default)]
 pub struct MergeStepRequest {
     pub force: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ProtectFileRequest {
+    pub path: String,
+    pub protected: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ProposePlanRequest {
+    pub goal: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateStepRequest {
+    pub title: String,
+    pub intent: Option<String>,
+    #[serde(default)]
+    pub allowed_files: Vec<String>,
+    #[serde(default)]
+    pub forbidden_files: Vec<String>,
+    pub verify_cmd: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ConnectClientRequest {
+    pub client: String,
+    pub global: Option<bool>,
+    pub sync_instructions: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ToggleHookRequest {
+    pub enabled: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -236,6 +273,95 @@ pub async fn post_vision_unlock(State(state): State<Arc<WebAppState>>) -> Result
     Ok(Json(sync_vision_or_404(&state)?))
 }
 
+pub async fn get_codebase(State(state): State<Arc<WebAppState>>) -> Result<Json<Value>> {
+    state.refresh_graph().await;
+    let vision = sync_vision_or_404(&state)?;
+    let graph = state.graph.read().await;
+    let overview = summarize_codebase(&graph, &vision);
+    Ok(Json(serde_json::to_value(overview).unwrap_or(Value::Null)))
+}
+
+pub async fn post_protect_file(
+    State(state): State<Arc<WebAppState>>,
+    Json(req): Json<ProtectFileRequest>,
+) -> Result<Json<VisionDoc>> {
+    let mut doc = sync_vision_or_404(&state)?;
+    if doc.dirty {
+        return Err(WebError::Conflict(
+            "Vision file was modified externally while locked; unlock or save rules first."
+                .to_string(),
+        ));
+    }
+
+    let norm = PosixPath::new(req.path.trim()).as_str().to_string();
+    if norm.is_empty() {
+        return Err(WebError::BadRequest(
+            "File path cannot be empty".to_string(),
+        ));
+    }
+
+    let rule = StructuralRule::ProtectedPath(norm);
+    if req.protected {
+        if !doc.rules.contains(&rule) {
+            doc.rules.push(rule);
+        }
+    } else {
+        doc.rules.retain(|r| r != &rule);
+    }
+
+    let expected = doc.content_hash.clone();
+    let saved = state.store.save_vision_atomic(
+        &state.repo_id,
+        &state.vision_path(),
+        &doc,
+        Some(&expected),
+    )?;
+    Ok(Json(saved))
+}
+
+pub async fn post_propose_plan(
+    State(state): State<Arc<WebAppState>>,
+    Json(req): Json<ProposePlanRequest>,
+) -> Result<(StatusCode, Json<Value>)> {
+    let goal = req.goal.trim();
+    if goal.is_empty() {
+        return Err(WebError::BadRequest(
+            "Describe what you want to build or fix first".to_string(),
+        ));
+    }
+
+    state.refresh_graph().await;
+    let vision = sync_vision_or_404(&state)?;
+    let graph = state.graph.read().await.clone();
+    let proposals = propose_steps_from_goal(&state.repo_root, &graph, &vision, goal);
+
+    let mut created_steps = Vec::with_capacity(proposals.len());
+    for prop in &proposals {
+        let step = state.store.create_step(
+            &state.repo_id,
+            NewStep {
+                id: None,
+                title: prop.title.clone(),
+                intent: prop.intent.clone(),
+                allowed_files: prop.allowed_files.clone(),
+                forbidden_files: prop.forbidden_files.clone(),
+                acceptance_criteria: vec!["Changes stay in approved files and checks pass".into()],
+                verify_cmd: prop.verify_cmd.clone(),
+                token_budget: 0,
+            },
+        )?;
+        created_steps.push(step);
+    }
+
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "steps": created_steps,
+            "proposals": proposals,
+        })),
+    ))
+}
+
 pub async fn list_steps(State(state): State<Arc<WebAppState>>) -> Result<Json<Vec<PlanStep>>> {
     Ok(Json(state.store.list_steps(&state.repo_id)?))
 }
@@ -276,6 +402,64 @@ pub async fn create_step(
     )?;
 
     Ok((StatusCode::CREATED, Json(step)))
+}
+
+pub async fn update_step(
+    State(state): State<Arc<WebAppState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<UpdateStepRequest>,
+) -> Result<Json<PlanStep>> {
+    let existing = find_repo_step(&state, &id)?;
+    if existing.status != StepStatus::Draft {
+        return Err(WebError::Conflict(format!(
+            "Only draft steps can be edited (step '{}' is '{}').",
+            existing.id,
+            existing.status.as_str()
+        )));
+    }
+
+    let title = req.title.trim().to_string();
+    if title.is_empty() {
+        return Err(WebError::BadRequest(
+            "Step title cannot be empty".to_string(),
+        ));
+    }
+    let intent = req
+        .intent
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| title.clone());
+    let verify_cmd = req
+        .verify_cmd
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let updated = state.store.update_draft_step(
+        &state.repo_id,
+        &id,
+        title,
+        intent,
+        req.allowed_files,
+        req.forbidden_files,
+        verify_cmd,
+    )?;
+    Ok(Json(updated))
+}
+
+pub async fn delete_step(
+    State(state): State<Arc<WebAppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>> {
+    let existing = find_repo_step(&state, &id)?;
+    if existing.status != StepStatus::Draft {
+        return Err(WebError::Conflict(format!(
+            "Only draft steps can be deleted (step '{}' is '{}').",
+            existing.id,
+            existing.status.as_str()
+        )));
+    }
+    state.store.delete_draft_step(&state.repo_id, &id)?;
+    Ok(Json(json!({ "deleted": id })))
 }
 
 pub async fn approve_step_plan(
@@ -467,16 +651,58 @@ pub async fn run_step(
     })))
 }
 
+fn build_agent_prompt(step: &PlanStep, vision: &VisionDoc) -> String {
+    let allowed = if step.allowed_files.is_empty() {
+        "the step's target files".to_string()
+    } else {
+        step.allowed_files.join(", ")
+    };
+    let protected: Vec<String> = vision
+        .rules
+        .iter()
+        .filter_map(|r| match r {
+            StructuralRule::ProtectedPath(p) => Some(p.clone()),
+            _ => None,
+        })
+        .chain(step.forbidden_files.iter().cloned())
+        .collect();
+    let verify_line = step
+        .verify_cmd
+        .as_deref()
+        .map(|c| format!("\n- Run check before finishing: `{c}`"))
+        .unwrap_or_default();
+    let protect_line = if protected.is_empty() {
+        String::new()
+    } else {
+        format!("\n- Do NOT touch protected files: {}", protected.join(", "))
+    };
+    format!(
+        "Work on step `{}` ({}) in this repository.\n- Goal: {}\n- Only edit: {}{}{}\n\nIf Ultron MCP is connected, call `get_active_step(claim=true)` and `get_surgical_context`, validate diffs with `validate_diff`, and finish with `record_step_result`.",
+        step.id, step.title, step.intent, allowed, protect_line, verify_line
+    )
+}
+
 pub async fn get_step_diff(
     State(state): State<Arc<WebAppState>>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Value>> {
     let step = find_repo_step(&state, &id)?;
+    let vision = sync_vision_or_404(&state)?;
+    let agent_prompt = build_agent_prompt(&step, &vision);
+    let plain_checks = step
+        .last_gate
+        .as_ref()
+        .map(|v| humanize_gate_verdict(v, &step))
+        .unwrap_or_default();
+
     if !matches!(step.status, StepStatus::Running | StepStatus::Gated) {
         return Ok(Json(json!({
             "step_id": step.id,
             "diff": "",
             "touched_files": [],
+            "change_summary": [],
+            "plain_checks": plain_checks,
+            "agent_prompt": agent_prompt,
         })));
     }
 
@@ -486,19 +712,29 @@ pub async fn get_step_diff(
             "step_id": step.id,
             "diff": "",
             "touched_files": [],
+            "change_summary": [],
+            "plain_checks": plain_checks,
+            "agent_prompt": agent_prompt,
         })));
     }
 
-    let diff =
-        tokio::task::spawn_blocking(move || WorktreeManager::capture_worktree_diff(&diff_root))
-            .await
-            .map_err(|e| WebError::Internal(e.to_string()))??;
+    let diff_root_clone = diff_root.clone();
+    let diff = tokio::task::spawn_blocking(move || {
+        WorktreeManager::capture_worktree_diff(&diff_root_clone)
+    })
+    .await
+    .map_err(|e| WebError::Internal(e.to_string()))??;
     let parsed = parse_unified_diff(&diff);
+    let graph = state.graph.read().await.clone();
+    let change_summary = summarize_diff_changes(&diff_root, &graph, &diff, true);
 
     Ok(Json(json!({
         "step_id": step.id,
         "diff": diff,
         "touched_files": parsed.touched_files,
+        "change_summary": change_summary,
+        "plain_checks": plain_checks,
+        "agent_prompt": agent_prompt,
     })))
 }
 
@@ -674,4 +910,116 @@ pub async fn abort_step(
             .store
             .abort_active_step(&state.repo_id, Some(&step.id))?,
     ))
+}
+
+fn hook_status_str(status: HookStatus) -> &'static str {
+    match status {
+        HookStatus::Installed => "installed",
+        HookStatus::NotInstalled => "not_installed",
+        HookStatus::ForeignHook => "foreign_hook",
+    }
+}
+
+fn client_has_ultron(path: &std::path::Path) -> bool {
+    std::fs::read_to_string(path).is_ok_and(|raw| raw.to_ascii_lowercase().contains("ultron"))
+}
+
+pub async fn get_integrations(State(state): State<Arc<WebAppState>>) -> Result<Json<Value>> {
+    let status = pre_commit_hook_status(&state.repo_root).unwrap_or(HookStatus::NotInstalled);
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ultron"));
+    let generic_snippet = McpInstaller::connect_client("generic", &state.repo_root, false, &exe)
+        .map(|o| o.snippet)
+        .unwrap_or_default();
+
+    let clients = [
+        (
+            "claude-code",
+            "Claude Code",
+            state.repo_root.join(".mcp.json"),
+            false,
+        ),
+        (
+            "cursor",
+            "Cursor",
+            state.repo_root.join(".cursor/mcp.json"),
+            false,
+        ),
+        (
+            "windsurf",
+            "Windsurf",
+            state.repo_root.join(".windsurf/mcp.json"),
+            false,
+        ),
+        (
+            "vscode",
+            "VS Code",
+            state.repo_root.join(".vscode/mcp.json"),
+            false,
+        ),
+    ]
+    .into_iter()
+    .map(|(id, label, path, global)| {
+        json!({
+            "id": id,
+            "label": label,
+            "global": global,
+            "connected": client_has_ultron(&path),
+            "config_path": path.to_string_lossy(),
+        })
+    })
+    .collect::<Vec<_>>();
+
+    let starter_prompt = "Use Ultron MCP for this repository. Start by calling `get_vision` and `get_active_step(claim=true)` (or `propose_plan` if no approved step is ready), inspect `get_surgical_context`, check edits with `validate_diff`, and finish with `record_step_result`.";
+
+    Ok(Json(json!({
+        "hook_status": hook_status_str(status),
+        "clients": clients,
+        "generic_snippet": generic_snippet,
+        "starter_prompt": starter_prompt,
+    })))
+}
+
+pub async fn post_connect_client(
+    State(state): State<Arc<WebAppState>>,
+    Json(req): Json<ConnectClientRequest>,
+) -> Result<Json<Value>> {
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ultron"));
+    let outcome = McpInstaller::connect_client(
+        &req.client,
+        &state.repo_root,
+        req.global.unwrap_or(false),
+        &exe,
+    )?;
+    let instructions_path = if req.sync_instructions.unwrap_or(true) {
+        Some(
+            McpInstaller::sync_harness_instructions(&state.repo_root)?
+                .to_string_lossy()
+                .to_string(),
+        )
+    } else {
+        None
+    };
+    Ok(Json(json!({
+        "client": outcome.client,
+        "written": outcome.written,
+        "path": outcome.path.map(|p| p.to_string_lossy().to_string()),
+        "snippet": outcome.snippet,
+        "instructions_path": instructions_path,
+    })))
+}
+
+pub async fn post_toggle_hook(
+    State(state): State<Arc<WebAppState>>,
+    Json(req): Json<ToggleHookRequest>,
+) -> Result<Json<Value>> {
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ultron"));
+    if req.enabled {
+        let _ = install_pre_commit_hook(&state.repo_root, &exe)?;
+    } else {
+        let _ = uninstall_pre_commit_hook(&state.repo_root)?;
+    }
+    let status = pre_commit_hook_status(&state.repo_root)?;
+    Ok(Json(json!({
+        "hook_status": hook_status_str(status),
+    })))
 }

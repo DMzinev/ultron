@@ -398,6 +398,78 @@ impl SqliteStore {
         tx.commit()?;
         Ok(updated)
     }
+
+    /// Update fields of an existing `Draft` step for `repo_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_draft_step(
+        &self,
+        repo_id: &str,
+        step_id: &str,
+        title: String,
+        intent: String,
+        allowed_files: Vec<String>,
+        forbidden_files: Vec<String>,
+        verify_cmd: Option<String>,
+    ) -> Result<PlanStep> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let step = fetch_step_for_repo(&tx, repo_id, step_id)?;
+        if step.status != StepStatus::Draft {
+            return Err(StoreError::InvalidStepTransition(format!(
+                "cannot edit step '{}' while status is '{}' (only 'draft' steps can be edited)",
+                step_id,
+                step.status.as_str()
+            )));
+        }
+
+        let norm_allowed = normalize_glob_list(allowed_files);
+        let norm_forbidden = normalize_glob_list(forbidden_files);
+        let now = chrono::Utc::now().to_rfc3339();
+        tx.execute(
+            r#"UPDATE steps
+               SET title = ?1,
+                   intent = ?2,
+                   allowed_files_json = ?3,
+                   forbidden_files_json = ?4,
+                   verify_cmd = ?5,
+                   updated_at = ?6
+               WHERE id = ?7 AND repo_id = ?8"#,
+            params![
+                title,
+                intent,
+                serde_json::to_string(&norm_allowed)?,
+                serde_json::to_string(&norm_forbidden)?,
+                verify_cmd,
+                now,
+                step_id,
+                repo_id,
+            ],
+        )?;
+        let updated = fetch_step_for_repo(&tx, repo_id, step_id)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Delete an existing `Draft` step for `repo_id`.
+    pub fn delete_draft_step(&self, repo_id: &str, step_id: &str) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let step = fetch_step_for_repo(&tx, repo_id, step_id)?;
+        if step.status != StepStatus::Draft {
+            return Err(StoreError::InvalidStepTransition(format!(
+                "cannot delete step '{}' while status is '{}' (only 'draft' steps can be deleted)",
+                step_id,
+                step.status.as_str()
+            )));
+        }
+
+        tx.execute(
+            "DELETE FROM steps WHERE id = ?1 AND repo_id = ?2",
+            params![step_id, repo_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
 }
 
 fn fetch_step_by_id(conn: &rusqlite::Connection, step_id: &str) -> Result<PlanStep> {

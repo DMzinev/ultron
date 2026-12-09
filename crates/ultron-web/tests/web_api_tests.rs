@@ -465,6 +465,326 @@ allow_auto_edit = true
     server.abort();
 }
 
+#[tokio::test]
+async fn test_web_codebase_overview_and_propose_plan_flow() {
+    let temp = TempRepo::new("codebase-propose");
+    let repo = temp.path();
+    init_rust_git_repo(repo);
+    fs::write(
+        repo.join("src/main.rs"),
+        "use crate::lib;\nfn main() {\n    let _ = lib::greet();\n}\n",
+    )
+    .unwrap();
+    git(repo, &["add", "src/main.rs"]);
+    git(repo, &["commit", "-m", "add caller"]);
+
+    let (base, server) = spawn_test_server(repo).await;
+    let client = reqwest::Client::new();
+
+    // Auto-starter vision should already exist on fresh repo
+    let cb_resp = client
+        .get(format!("{base}/api/v1/codebase"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cb_resp.status(), StatusCode::OK);
+    let cb: Value = cb_resp.json().await.unwrap();
+    assert_eq!(cb["total_files"].as_u64(), Some(2));
+    let lib_card = cb["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["path"] == "src/lib.rs")
+        .expect("missing src/lib.rs card");
+    assert_eq!(lib_card["caller_count"].as_u64(), Some(1));
+
+    // Propose plan from plain-English goal -> persists Draft step(s) with token_budget == 0
+    let propose_resp = client
+        .post(format!("{base}/api/v1/plan/propose"))
+        .json(&json!({ "goal": "update greet in lib" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(propose_resp.status(), StatusCode::CREATED);
+    let proposed: Value = propose_resp.json().await.unwrap();
+    let created_steps = proposed["steps"].as_array().unwrap();
+    assert!(!created_steps.is_empty());
+    assert_eq!(created_steps[0]["status"], "Draft");
+    assert_eq!(created_steps[0]["token_budget"].as_u64(), Some(0));
+    assert!(created_steps[0]["allowed_files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f == "src/lib.rs"));
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn test_web_protect_file_toggle_preserves_lock_and_draft_step_crud() {
+    let temp = TempRepo::new("protect-crud");
+    let repo = temp.path();
+    init_rust_git_repo(repo);
+    write_starter_vision(repo);
+
+    let (base, server) = spawn_test_server(repo).await;
+    let client = reqwest::Client::new();
+
+    // Lock vision first
+    let locked: VisionDoc = client
+        .post(format!("{base}/api/v1/vision/lock"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(locked.locked && !locked.dirty);
+
+    // 1-click protect src/lib.rs while locked -> preserves locked == true && dirty == false
+    let protect_resp = client
+        .post(format!("{base}/api/v1/rules/protect"))
+        .json(&json!({ "path": "src/lib.rs", "protected": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(protect_resp.status(), StatusCode::OK);
+    let protected_doc: VisionDoc = protect_resp.json().await.unwrap();
+    assert!(protected_doc.locked);
+    assert!(!protected_doc.dirty);
+
+    let cb: Value = client
+        .get(format!("{base}/api/v1/codebase"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let lib_card = cb["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["path"] == "src/lib.rs")
+        .unwrap();
+    assert_eq!(lib_card["is_protected"], true);
+
+    // Create Draft step -> edit via PUT -> delete via DELETE
+    let draft: PlanStep = client
+        .post(format!("{base}/api/v1/steps"))
+        .json(&json!({
+            "title": "Initial title",
+            "intent": "Initial intent",
+            "allowed_files": ["src/lib.rs"]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(draft.token_budget, 0);
+
+    let edit_resp = client
+        .put(format!("{base}/api/v1/steps/{}", draft.id))
+        .json(&json!({
+            "title": "Edited draft title",
+            "intent": "Edited intent",
+            "allowed_files": ["src/main.rs"],
+            "forbidden_files": ["src/lib.rs"],
+            "verify_cmd": "cargo check"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(edit_resp.status(), StatusCode::OK);
+    let edited: PlanStep = edit_resp.json().await.unwrap();
+    assert_eq!(edited.title, "Edited draft title");
+    assert_eq!(edited.allowed_files, vec!["src/main.rs"]);
+
+    let del_resp = client
+        .delete(format!("{base}/api/v1/steps/{}", draft.id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), StatusCode::OK);
+
+    // Non-Draft step (Approved) must reject PUT and DELETE with 409 Conflict
+    let step2: PlanStep = client
+        .post(format!("{base}/api/v1/steps"))
+        .json(&json!({
+            "title": "Locked step",
+            "allowed_files": ["src/lib.rs"]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .post(format!("{base}/api/v1/steps/{}/approve-plan", step2.id))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    let conflict_put = client
+        .put(format!("{base}/api/v1/steps/{}", step2.id))
+        .json(&json!({
+            "title": "Cannot edit approved",
+            "allowed_files": ["src/lib.rs"]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict_put.status(), StatusCode::CONFLICT);
+
+    let conflict_del = client
+        .delete(format!("{base}/api/v1/steps/{}", step2.id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict_del.status(), StatusCode::CONFLICT);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn test_web_diff_includes_plain_change_summary_and_hook_connect_endpoints() {
+    let temp = TempRepo::new("diff-integrations");
+    let repo = temp.path();
+    init_rust_git_repo(repo);
+    write_starter_vision(repo);
+
+    let config_toml = if cfg!(windows) {
+        r#"[runners.custom_mock]
+command = "powershell"
+args = ["-NoProfile", "-Command", "Add-Content -Path 'src/lib.rs' -Value 'pub fn plain_summary_fn() -> i32 { 9 }'"]
+allow_auto_edit = true
+"#
+    } else {
+        r#"[runners.custom_mock]
+command = "sh"
+args = ["-c", "printf '\npub fn plain_summary_fn() -> i32 { 9 }\n' >> src/lib.rs"]
+allow_auto_edit = true
+"#
+    };
+    fs::write(repo.join(".ultron/config.toml"), config_toml).unwrap();
+
+    let (base, server) = spawn_test_server(repo).await;
+    let client = reqwest::Client::new();
+
+    client
+        .post(format!("{base}/api/v1/vision/lock"))
+        .send()
+        .await
+        .unwrap();
+
+    let ok_verify = if cfg!(windows) {
+        "cmd /C echo ok"
+    } else {
+        "echo ok"
+    };
+    let step: PlanStep = client
+        .post(format!("{base}/api/v1/steps"))
+        .json(&json!({
+            "title": "Add helper fn",
+            "allowed_files": ["src/lib.rs"],
+            "verify_cmd": ok_verify
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    client
+        .post(format!("{base}/api/v1/steps/{}/approve-plan", step.id))
+        .send()
+        .await
+        .unwrap();
+    let run_resp = client
+        .post(format!("{base}/api/v1/steps/{}/run", step.id))
+        .json(&json!({ "runner": "custom_mock" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(run_resp.status(), StatusCode::OK);
+
+    let diff_json: Value = client
+        .get(format!("{base}/api/v1/steps/{}/diff", step.id))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let summaries = diff_json["change_summary"].as_array().unwrap();
+    assert_eq!(summaries.len(), 1);
+    assert!(summaries[0]["added_symbols"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s == "plain_summary_fn"));
+    let checks = diff_json["plain_checks"].as_array().unwrap();
+    assert_eq!(checks.len(), 4);
+    assert!(checks.iter().all(|c| c["passed"] == true));
+    assert!(!diff_json["agent_prompt"].as_str().unwrap_or("").is_empty());
+
+    // Integrations, git pre-commit hook toggle, and repo-local MCP connect
+    let int_before: Value = client
+        .get(format!("{base}/api/v1/integrations"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(int_before["hook_status"], "not_installed");
+    assert!(!int_before["starter_prompt"]
+        .as_str()
+        .unwrap_or("")
+        .is_empty());
+
+    let hook_on: Value = client
+        .post(format!("{base}/api/v1/hook"))
+        .json(&json!({ "enabled": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(hook_on["hook_status"], "installed");
+
+    let connect_cursor = client
+        .post(format!("{base}/api/v1/connect"))
+        .json(&json!({ "client": "cursor", "global": false, "sync_instructions": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(connect_cursor.status(), StatusCode::OK);
+    assert!(repo.join(".cursor/mcp.json").is_file());
+    assert!(repo.join(".ultron/HARNESS_INSTRUCTIONS.md").is_file());
+
+    let hook_off: Value = client
+        .post(format!("{base}/api/v1/hook"))
+        .json(&json!({ "enabled": false }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(hook_off["hook_status"], "not_installed");
+
+    server.abort();
+}
+
 #[test]
 fn test_embedded_spa_under_800_lines_and_zero_game_assets() {
     let files = ["index.html", "style.css", "app.js"];

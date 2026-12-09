@@ -9,14 +9,14 @@ use std::sync::Arc;
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde_json::json;
 use thiserror::Error;
 use tokio::sync::{Mutex, RwLock};
 use ultron_core::{normalize_repo_root, SystemGraph};
 use ultron_harness::HarnessError;
-use ultron_mcp::repo_id_for_root;
+use ultron_mcp::{repo_id_for_root, McpError};
 use ultron_parser::build_repo_graph;
 use ultron_store::{SqliteStore, StoreError};
 
@@ -73,6 +73,12 @@ impl From<HarnessError> for WebError {
 impl From<std::io::Error> for WebError {
     fn from(err: std::io::Error) -> Self {
         Self::Internal(err.to_string())
+    }
+}
+
+impl From<McpError> for WebError {
+    fn from(err: McpError) -> Self {
+        Self::BadRequest(err.to_string())
     }
 }
 
@@ -139,6 +145,7 @@ impl WebAppState {
 pub fn create_router(state: Arc<WebAppState>) -> Router {
     Router::new()
         .route("/api/v1/status", get(routes::get_status))
+        .route("/api/v1/codebase", get(routes::get_codebase))
         .route("/api/v1/telemetry", get(routes::get_telemetry))
         .route(
             "/api/v1/vision",
@@ -146,9 +153,15 @@ pub fn create_router(state: Arc<WebAppState>) -> Router {
         )
         .route("/api/v1/vision/lock", post(routes::post_vision_lock))
         .route("/api/v1/vision/unlock", post(routes::post_vision_unlock))
+        .route("/api/v1/rules/protect", post(routes::post_protect_file))
+        .route("/api/v1/plan/propose", post(routes::post_propose_plan))
         .route(
             "/api/v1/steps",
             get(routes::list_steps).post(routes::create_step),
+        )
+        .route(
+            "/api/v1/steps/:id",
+            put(routes::update_step).delete(routes::delete_step),
         )
         .route(
             "/api/v1/steps/:id/approve-plan",
@@ -160,6 +173,9 @@ pub fn create_router(state: Arc<WebAppState>) -> Router {
         .route("/api/v1/steps/:id/merge", post(routes::merge_step))
         .route("/api/v1/steps/:id/rollback", post(routes::rollback_step))
         .route("/api/v1/steps/:id/abort", post(routes::abort_step))
+        .route("/api/v1/integrations", get(routes::get_integrations))
+        .route("/api/v1/connect", post(routes::post_connect_client))
+        .route("/api/v1/hook", post(routes::post_toggle_hook))
         .fallback(assets::serve_spa)
         .with_state(state)
 }
