@@ -252,7 +252,7 @@ pub fn handle_json_rpc_request(line: &str, state: &mut McpServerState) -> Option
                 },
                 "serverInfo": {
                     "name": "ultron-mcp-rust",
-                    "version": "2.0.0"
+                    "version": env!("CARGO_PKG_VERSION")
                 }
             });
             JsonRpcResponse::success(req_id, result)

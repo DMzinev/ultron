@@ -19,7 +19,7 @@ use ultron_core::normalize_repo_root;
 #[derive(Parser)]
 #[command(
     name = "ultron",
-    version = "2.0.0",
+    version = env!("CARGO_PKG_VERSION"),
     author = "Ultron Team",
     about = "Ultron 2.0: Anti-Drift AI Coding Harness"
 )]
