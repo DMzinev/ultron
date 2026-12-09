@@ -559,6 +559,7 @@ document.addEventListener("submit", async (e) => {
         title: String(fd.get("title") || "").trim(),
         intent: String(fd.get("intent") || "").trim(),
         allowed_files: String(fd.get("allowed") || "").split(",").map((s) => s.trim()).filter(Boolean),
+        forbidden_files: state.steps.find((s) => s.id === id)?.forbidden_files || [],
         verify_cmd: String(fd.get("verify") || "").trim() || null,
       }),
     });
