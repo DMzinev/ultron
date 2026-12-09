@@ -1,0 +1,25 @@
+[package]
+name = "ultron-mcp"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Native Async MCP Server for Ultron"
+
+[dependencies]
+ultron-core = { path = "../ultron-core" }
+ultron-parser = { path = "../ultron-parser" }
+ultron-store = { path = "../ultron-store" }
+ultron-harness = { path = "../ultron-harness" }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+sha2 = { workspace = true }
+chrono = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+anyhow = { workspace = true }

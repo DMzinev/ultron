@@ -1,0 +1,22 @@
+[package]
+name = "ultron-harness"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Anti-drift coding harness: worktrees, diffs, surgical context, and guardrail gate"
+
+[dependencies]
+ultron-core = { path = "../ultron-core" }
+ultron-parser = { path = "../ultron-parser" }
+ultron-store = { path = "../ultron-store" }
+globset = { workspace = true }
+petgraph = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+toml = { workspace = true }
+tracing = { workspace = true }

@@ -1,117 +1,12 @@
-# Python bytecode and caches
-__pycache__/
-*.pyc
-*.pyo
-*.pyd
-*.so
+# Rust build artifacts & local cargo config
+target/
+.cargo/
 
-# Local databases and RKM state
-.ultron/
-!/.ultron/
-/.ultron/*
-!/.ultron/evidence/
-/.ultron/evidence/*
-!/.ultron/evidence/falsification_baseline.json
-*.db
-*.sqlite
-*.db-shm
-*.db-wal
+# Ultron harness runtime state
+.ultron/harness.db*
+.ultron/worktrees/
+.ultron/.active_packet.md
 
-# Runtime output written by the server (saved sessions)
-/data/
-**/data/
-
-# Environments and IDEs
-.venv/
-env/
-venv/
-.idea/
-.vscode/
-.ds_store
-
-# Build & packaging
-dist/
-build/
-*.egg-info/
-
-# Internal development artifacts (not shipped)
-.synapse/
-scratch/
-synapse_project
-walkthrough.md
-ultron/walkthrough.md
-
-# Internal process documents
-RELEASE_CHECKLIST.md
-RELEASE_READINESS_DASHBOARD.md
-release_report.json
-
-# Internal meta/experiment data
-ultron/meta/audit_package.yaml
-ultron/meta/audit_telemetry.jsonl
-ultron/meta/blind_feedback*.jsonl
-ultron/meta/blind_study_*
-ultron/meta/evolution_ledger.json
-ultron/meta/experiment_log.jsonl
-ultron/meta/logistic_coefficients.json
-ultron/meta/reality_deltas.jsonl
-ultron/meta/subagents_config.json
-ultron/meta/active_pledges.json
-ultron/meta/human_feedback.jsonl
-ultron/data/ledger.json
-ultron/.synapse/
-ultron.spec
-
-# Backup & temporary verification artifacts
-*.bak
-.bak
-*.tmp_verification
-umags/.cache/
-
-# Fuzz test residue & Windows reserved device collisions
-aux
-con
-com1
-prn
-%00
-..*
-
-# Generated and historical audit reports & data dumps (Task A2 & Task E2)
-*_TRACE.md
-*_REPORT.md
-!docs/benchmarks/*
-!.github/ISSUE_TEMPLATE/*
-*_AUDIT.md
-*_MATRIX.md
-*_MATRIX.json
-*_CENSUS.md
-*_LOG.md
-!PROJECT_LOG.md
-*_LEDGER.md
-*_REGISTER.md
-*_REALITY.json
-*_SCORECARD.md
-*_BASELINE.md
-*_TRIAL.md
-PHASE*
-ULTRON_PHASE*
-ULTRON_DOGFOOD_SESSION.md
-SEMANTIC_TRUTH_AUDIT.md
-SYSTEM_RESPONSIBILITY_MAP.md
-UI_PRESENTATION_AUDIT.md
-benchmark_matrix.json
-live_api_census_results.json
-openai_model_feedback.md
-reality_audit.py
-reality_audit_data.json
-scratch_audit_results.json
-scratch_live_audit.py
-release/three_pillars_adversarial_report.json
-ultron_report.md
-ultron/meta/dogfood_session.json
-ultron/meta/state_census.json
-uv.lock
-
-# Historical phase reports archive
-!docs/audits/legacy_phase_reports/
-!docs/audits/legacy_phase_reports/**
+# OS junk
+.DS_Store
+Thumbs.db
