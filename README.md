@@ -12,12 +12,29 @@ Ultron enforces a strict sequential loop so AI agents cannot silently rewrite pr
 init -> vision lock -> plan add/approve -> context / run -> gate -> approve (squash merge)
 ```
 
+### Installation
+
+Download a prebuilt single binary from [GitHub Releases](https://github.com/DMzinev/ultron/releases):
+
+- **Linux (`x86_64`)**: `ultron-x86_64-unknown-linux-gnu.tar.gz`
+- **macOS Apple Silicon (`arm64`)**: `ultron-aarch64-apple-darwin.tar.gz`
+- **macOS Intel (`x86_64`)**: `ultron-x86_64-apple-darwin.tar.gz`
+- **Windows (`x86_64`)**: `ultron-x86_64-pc-windows-msvc.zip`
+
+Verify checksums against `SHA256SUMS.txt`, extract `ultron` (or `ultron.exe`) onto your `PATH`, or install from source:
+
+```bash
+# Linux / macOS tarball
+tar -xzf ultron-x86_64-unknown-linux-gnu.tar.gz
+sha256sum -c SHA256SUMS.txt --ignore-missing
+
+# Or build from source (Rust toolchain required)
+cargo install --path crates/ultron-cli
+```
+
 ### 60-Second Quick Start
 
 ```bash
-# Build and install from source (Rust toolchain required)
-cargo install --path crates/ultron-cli
-
 # 1. Initialize .ultron/harness.db, .ultron/vision.md, and initial AST graph
 ultron init
 
@@ -34,13 +51,48 @@ ultron plan add \
   --allow src/lib.rs
 ultron plan approve step-1
 
-# 4. Compile a bounded surgical context packet (offline) or run an opt-in CLI runner
+# 4. Compile a bounded surgical context packet, run the API runner, or run an opt-in CLI runner
 ultron context step-1 --format markdown --budget 1200
+ultron run step-1 --runner api
 ultron run step-1 --runner claude --auto-edit
 
-# 5. Inspect status & compression telemetry, then atomically squash-merge
+# 5. Inspect status & compression telemetry (or launch the local Control Room UI), then squash-merge
 ultron status
+ultron ui --port 8000
 ultron approve step-1
+```
+
+---
+
+## Pre-Write Gated API Runner (`--runner api`)
+
+Run any OpenAI-compatible chat completions endpoint (OpenAI, Grok/xAI, OpenRouter, or local Ollama/vLLM/LM Studio) with **pre-write diff validation**: Ultron compiles the surgical context packet, parses the returned unified diff in-memory, and runs `evaluate_diff_gate` *before* writing a single byte to the step worktree—retrying with remediation feedback if a guardrail blocks:
+
+```bash
+export ULTRON_API_KEY="sk-..."
+export ULTRON_API_BASE="https://api.openai.com/v1" # or https://api.x.ai/v1, https://openrouter.ai/api/v1, http://localhost:11434/v1
+export ULTRON_MODEL="gpt-4o-mini"
+ultron run step-1 --runner api
+```
+
+Or configure defaults in `.ultron/config.toml`:
+
+```toml
+[api]
+api_base = "https://openrouter.ai/api/v1"
+model = "anthropic/claude-3.7-sonnet"
+max_retries = 1
+```
+
+---
+
+## Local Control Room UI (`ultron ui`)
+
+Inspect vision lock status, edit `.ultron/vision.md` with optimistic hash conflict protection (`409 Conflict` on stale edits), review worktree diffs, gate steps, and squash-merge from a zero-dependency local web UI backed by `.ultron/harness.db`:
+
+```bash
+ultron ui                # Binds 127.0.0.1:8000 and opens browser
+ultron ui --port 8080 --no-open
 ```
 
 If a runner crashes or stalls mid-step, recover cleanly with:
@@ -127,9 +179,20 @@ Ultron v2 is a pure-Rust Cargo workspace organized into six focused crates:
 - **`ultron-core`**: Pure domain models (`SystemGraph`, `PosixPath`, `VisionDoc`, `PlanStep`, `GateVerdict`, `TelemetryEvent`), Tarjan SCC cycle detection (`detect_cycles`, `would_create_cycle`), blast-radius traversal, and architectural health scoring.
 - **`ultron-parser`**: Multi-language Tree-sitter AST extractor (Rust, Python, TypeScript/JavaScript, Go, Java, C, C++, SQL) with structured parameter/return signatures, cyclomatic complexity, and cross-file import resolution.
 - **`ultron-store`**: SQLite WAL persistence (`.ultron/harness.db`) for graph snapshots, fail-closed SHA-256 vision locking, single-active-step enforcement, crash recovery (`abort_active_step`), and token-compression telemetry.
-- **`ultron-harness`**: Unified diff parser and in-memory patch applier, token-budgeted surgical context compiler with honest neighborhood baseline measurement, deterministic guardrail gate (`evaluate_diff_gate`), Git worktree lifecycle (`WorktreeManager`), pre-commit hook management, and opt-in external CLI runners.
+- **`ultron-harness`**: Unified diff parser and in-memory patch applier, token-budgeted surgical context compiler with honest neighborhood baseline measurement, deterministic guardrail gate (`evaluate_diff_gate`), Git worktree lifecycle (`WorktreeManager`), pre-commit hook management, pre-write gated OpenAI-compatible API runner (`--runner api`), and opt-in external CLI runners.
 - **`ultron-mcp`**: Multi-repo stdio JSON-RPC 2.0 MCP server (`McpServerState`) with incremental mtime/SHA-256 graph refresh and safe client config merging (`McpInstaller`).
-- **`ultron-cli`**: Single `ultron` binary exposing the full harness workflow (`init`, `vision`, `plan`, `context`, `run`, `gate`, `approve`, `rollback`, `abort`, `hook`, `connect`, `mcp`, `status`, `scan`, `blast-radius`).
+- **`ultron-web`**: Thin Axum Control Room (`ultron ui`) serving an embedded `< 800` LOC SPA over real SQLite and Git worktree state.
+- **`ultron-cli`**: Single `ultron` binary exposing the full harness workflow (`init`, `vision`, `plan`, `context`, `run`, `gate`, `approve`, `rollback`, `abort`, `hook`, `connect`, `mcp`, `ui`, `status`, `scan`, `blast-radius`).
+
+---
+
+## Offline Drift & Compression Benchmark
+
+Verify all 8 drift-blocking guardrails, 0 false positives across valid edits, >= 40% surgical context compression against the neighborhood baseline, and sub-500ms scan + context + gate latency completely offline:
+
+```bash
+cargo test -p ultron-harness --test harness_eval -- --nocapture
+```
 
 ---
 
