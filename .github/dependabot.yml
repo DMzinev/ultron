@@ -3,7 +3,6 @@
 
 version: 2
 updates:
-  # Maintain GitHub Actions dependencies
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
@@ -12,11 +11,10 @@ updates:
       - "dependencies"
       - "ci"
 
-  # Maintain Python pip dependencies
-  - package-ecosystem: "pip"
+  - package-ecosystem: "cargo"
     directory: "/"
     schedule:
       interval: "monthly"
     labels:
       - "dependencies"
-      - "python"
+      - "rust"

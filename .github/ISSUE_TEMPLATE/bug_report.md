@@ -19,13 +19,13 @@ Steps to reproduce the behavior:
 A clear and concise description of what you expected to happen.
 
 ### Environment & Versions
-- **OS**: [e.g. Windows 11, Ubuntu 24.04, macOS Sonoma]
-- **Python Version**: [e.g. 3.10.12, 3.11.8, 3.12.2]
-- **Ultron Version**: [e.g. 1.1.0, master commit sha]
+- **OS / Arch**: [e.g. Windows 11 x86_64, Ubuntu 24.04 x86_64, macOS arm64]
+- **Ultron Version**: [output of `ultron --version` or commit sha]
+- **MCP Client / Runner (if applicable)**: [e.g. Claude Code, Codex, Cursor, Windsurf, Antigravity, api, packet]
 
-### Terminal Output / Traceback
+### Terminal Output
 ```text
-Paste terminal output or traceback here
+Paste terminal output here
 ```
 
 ### Additional Context

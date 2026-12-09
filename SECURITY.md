@@ -2,36 +2,25 @@
 
 ## Supported Versions
 
-Ultron takes software security seriously. We provide active security patches and updates for the following versions:
-
 | Version | Supported          |
 | ------- | ------------------ |
-| 1.1.x   | :white_check_mark: |
-| 1.0.x   | :white_check_mark: |
-| < 1.0   | :x:                |
+| 2.0.x   | :white_check_mark: |
+| < 2.0   | :x:                |
 
 ---
 
 ## Reporting a Vulnerability
 
-If you discover a security vulnerability within Ultron, please report it responsibly:
-
 1. **Do not open a public GitHub issue** for undisclosed security vulnerabilities.
-2. Please report the issue privately by opening a [GitHub Security Advisory](https://github.com/DMzinev/ultron/security/advisories/new) or by emailing the project maintainers.
-3. Include detailed steps to reproduce the vulnerability, sample payloads, and expected vs actual behavior.
-4. You will receive an acknowledgment within **48 hours** with an assessment of the vulnerability and next steps.
+2. Report privately via [GitHub Security Advisories](https://github.com/DMzinev/ultron/security/advisories/new).
+3. Include reproduction steps, environment details, and expected vs. actual behavior.
 
 ---
 
-## Architectural Security Commitments
+## Security & Isolation Architecture
 
-Ultron is engineered from the ground up with defensive security principles:
-
-1. **Zero External Telemetry / Complete Air-Gap Privacy**:
-   - Ultron never sends your source code, AST metrics, or file paths to remote servers or third-party cloud APIs.
-   - All risk evaluations, dependency graphs, and AST parses run 100% locally on your machine.
-2. **Local Loopback Isolation**:
-   - The web dashboard and REST API bind exclusively to `127.0.0.1` (loopback interface) with strict CORS origin verification. External networks cannot access the running API.
-3. **Path Traversal & Host Boundary Guards**:
-   - All incoming file paths are sanitized via canonical `os.path.abspath` resolution.
-   - The engine explicitly refuses to scan host filesystem roots (`/` or `C:\`) to prevent host-level exposure or unbounded denial-of-service file traversals.
+- **Local-First Analysis & Storage:** AST parsing, dependency graphs, SQLite state (`.ultron/harness.db`), and stdio MCP calls run locally on your machine with zero telemetry.
+- **Explicit Opt-In for Agent File Edits:** `ultron run` requires explicit `--auto-edit` or `allow_auto_edit = true` in `.ultron/config.toml` before passing non-interactive write flags to external CLI agents (`claude`, `codex`, `aider`, `gemini`).
+- **Pre-Write Diff Gating for API Mode:** When `--runner api` is invoked against a user-configured OpenAI-compatible endpoint (`ULTRON_API_BASE` / `ULTRON_API_KEY`), only the bounded surgical context packet is sent, and returned patches are validated in-memory before any disk write.
+- **Loopback Web Binding:** `ultron ui` binds exclusively to `127.0.0.1`.
+- **Path Traversal Protection:** Repository and patch paths normalize through `PosixPath` and reject parent-directory (`..`) or `.ultron/` mutations during step execution.
