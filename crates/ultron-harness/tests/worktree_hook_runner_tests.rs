@@ -72,6 +72,8 @@ fn init_git_repo_with_commit(repo: &Path) {
 fn sample_packet(step_id: &str) -> SurgicalPacket {
     SurgicalPacket {
         step_id: step_id.to_string(),
+        step_title: "Update hello helper".to_string(),
+        step_intent: "Return 42 from hello()".to_string(),
         vision_summary: "Keep module boundaries strict.".to_string(),
         non_goals: vec!["Cloud sync".to_string()],
         structural_rules: vec![StructuralRule::MaxComplexity(10)],
@@ -80,6 +82,7 @@ fn sample_packet(step_id: &str) -> SurgicalPacket {
         acceptance_criteria: vec!["hello returns 42".to_string()],
         verify_cmd: Some("cargo test".to_string()),
         prior_remediation: None,
+        human_feedback: None,
         target_signatures: vec!["src/lib.rs: pub fn hello() -> i32".to_string()],
         caller_signatures: Vec::new(),
         dependency_signatures: Vec::new(),

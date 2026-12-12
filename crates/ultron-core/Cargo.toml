@@ -9,13 +9,11 @@ description = "Pure domain kernel and graph algorithms for Ultron"
 
 [dependencies]
 serde = { workspace = true }
-serde_json = { workspace = true }
 petgraph = { workspace = true }
 thiserror = { workspace = true }
 uuid = { workspace = true }
-chrono = { workspace = true }
-tracing = { workspace = true }
 sha2 = { workspace = true }
 
 [dev-dependencies]
 anyhow = { workspace = true }
+serde_json = { workspace = true }

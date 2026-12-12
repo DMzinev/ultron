@@ -11,6 +11,7 @@ description = "Anti-drift coding harness: worktrees, diffs, surgical context, an
 ultron-core = { path = "../ultron-core" }
 ultron-parser = { path = "../ultron-parser" }
 ultron-store = { path = "../ultron-store" }
+chrono = { workspace = true }
 globset = { workspace = true }
 petgraph = { workspace = true }
 reqwest = { workspace = true }

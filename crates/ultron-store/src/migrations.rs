@@ -128,6 +128,18 @@ CREATE INDEX IF NOT EXISTS idx_telemetry_repo
     ON telemetry_events(repo_id, created_at);
 "#;
 
+fn table_has_column(conn: &Connection, table: &str, col: &str) -> Result<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == col {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub fn run_migrations(conn: &mut Connection) -> Result<()> {
     let now = chrono::Utc::now().to_rfc3339();
     for (version, ddl) in [
@@ -142,5 +154,18 @@ pub fn run_migrations(conn: &mut Connection) -> Result<()> {
             params![version, now],
         )?;
     }
+
+    // Schema v5: additive human <-> agent handoff columns on steps (idempotent).
+    if !table_has_column(conn, "steps", "agent_summary")? {
+        conn.execute("ALTER TABLE steps ADD COLUMN agent_summary TEXT", [])?;
+    }
+    if !table_has_column(conn, "steps", "human_feedback")? {
+        conn.execute("ALTER TABLE steps ADD COLUMN human_feedback TEXT", [])?;
+    }
+    conn.execute(
+        "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (5, ?1)",
+        params![now],
+    )?;
+
     Ok(())
 }

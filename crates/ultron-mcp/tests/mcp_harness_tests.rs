@@ -159,7 +159,10 @@ fn test_mcp_lists_all_seven_harness_tools() {
         .collect();
 
     let expected: BTreeSet<String> = [
+        "start_next_step",
         "get_vision",
+        "get_codebase_overview",
+        "get_blast_radius",
         "list_steps",
         "get_active_step",
         "propose_plan",
@@ -171,8 +174,26 @@ fn test_mcp_lists_all_seven_harness_tools() {
     .map(String::from)
     .collect();
 
-    assert_eq!(names.len(), 7);
+    assert_eq!(names.len(), 10);
     assert_eq!(names, expected);
+    assert!(init_resp["result"]["instructions"]
+        .as_str()
+        .is_some_and(|s| s.contains("start_next_step")));
+
+    let res_list = rpc_call(
+        &mut state,
+        json!({ "jsonrpc": "2.0", "id": 3, "method": "resources/list" }),
+    );
+    assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 4);
+
+    let prompt_list = rpc_call(
+        &mut state,
+        json!({ "jsonrpc": "2.0", "id": 4, "method": "prompts/list" }),
+    );
+    assert_eq!(
+        prompt_list["result"]["prompts"].as_array().unwrap().len(),
+        3
+    );
 }
 
 #[test]
@@ -623,4 +644,167 @@ fn test_record_step_result_parses_multiline_edit_and_untracked_file_ast() {
     assert!(!is_err, "clean applied edits should pass: {rec_good}");
     assert_eq!(rec_good["step"]["status"], "Gated");
     assert_eq!(rec_good["verdict"]["passed"], true);
+}
+
+#[test]
+fn test_zero_copy_paste_mcp_loop_with_feedback_live_validate_and_autoloaded_rules() {
+    let repo = TempDir::new("zero-copy-paste");
+    let repo_id = init_harness_repo(
+        repo.path(),
+        "Zero copy-paste MCP workflow test repo.",
+        "pub fn greet() -> i32 {\n    1\n}\n",
+    );
+
+    let mut state = McpServerState::new(repo.path().to_path_buf());
+    let _ = rpc_call(
+        &mut state,
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+    );
+
+    // 1. Agent understands codebase via Ultron MCP instead of raw grepping
+    let (ov_err, overview) = call_tool(&mut state, 2, "get_codebase_overview", json!({}));
+    assert!(!ov_err, "overview failed: {overview}");
+    assert_eq!(overview["total_files"], 3);
+
+    let (br_err, blast) = call_tool(
+        &mut state,
+        3,
+        "get_blast_radius",
+        json!({ "target_file": "src/lib.rs" }),
+    );
+    assert!(!br_err, "blast radius failed: {blast}");
+    assert_eq!(blast["target_file"], "src/lib.rs");
+
+    // 2. Agent proposes plan from plain-English goal
+    let (prop_err, proposed) = call_tool(
+        &mut state,
+        4,
+        "propose_plan",
+        json!({ "goal": "update greet in src/lib.rs" }),
+    );
+    assert!(!prop_err, "propose_plan(goal) failed: {proposed}");
+    let step_id = proposed["created_steps"][0]["id"]
+        .as_str()
+        .expect("step id")
+        .to_string();
+
+    // Human approves the drafted step
+    let store = SqliteStore::open(repo.path().join(".ultron/harness.db")).unwrap();
+    store.approve_step_plan(&step_id).unwrap();
+
+    // 3. One-call start_next_step returns claimed step, goal, rendered context, and target file contents
+    let (start_err, start_payload) = call_tool(&mut state, 5, "start_next_step", json!({}));
+    assert!(!start_err, "start_next_step failed: {start_payload}");
+    assert_eq!(start_payload["claimed"], true);
+    assert_eq!(start_payload["active_step"]["id"], step_id);
+    assert!(!start_payload["packet"]["step_title"]
+        .as_str()
+        .unwrap_or("")
+        .is_empty());
+    assert!(start_payload["rendered_context"]
+        .as_str()
+        .unwrap_or("")
+        .contains("update greet"));
+    assert!(start_payload["target_file_contents"]["src/lib.rs"]
+        .as_str()
+        .unwrap_or("")
+        .contains("pub fn greet()"));
+
+    // 4. Agent edits src/lib.rs on disk and validates LIVE workspace without hand-writing unified diff
+    fs::write(
+        repo.path().join("src/lib.rs"),
+        "pub fn greet() -> i32 {\n    42\n}\n",
+    )
+    .unwrap();
+    let (val_err, val_payload) = call_tool(&mut state, 6, "validate_diff", json!({}));
+    assert!(!val_err, "live validate_diff failed: {val_payload}");
+    assert_eq!(val_payload["passed"], true);
+    assert_eq!(val_payload["source"], "live_workspace");
+
+    // 5. Agent submits with summary -> persisted in SQLite
+    let (rec_err, rec_payload) = call_tool(
+        &mut state,
+        7,
+        "record_step_result",
+        json!({ "summary": "Updated greet() to return 42" }),
+    );
+    assert!(!rec_err, "record_step_result failed: {rec_payload}");
+    assert_eq!(
+        rec_payload["step"]["agent_summary"],
+        "Updated greet() to return 42"
+    );
+    assert!(rec_payload["plain_checks"].as_array().is_some());
+
+    // 6. Human sends review feedback via Ultron -> agent receives it automatically on next start_next_step
+    let with_fb = store
+        .request_step_changes(&repo_id, &step_id, "Please add a doc comment to greet()")
+        .unwrap();
+    assert_eq!(with_fb.status, StepStatus::Running);
+    assert_eq!(
+        with_fb.human_feedback.as_deref(),
+        Some("Please add a doc comment to greet()")
+    );
+
+    let (resume_err, resume_payload) = call_tool(&mut state, 8, "start_next_step", json!({}));
+    assert!(
+        !resume_err,
+        "resume start_next_step failed: {resume_payload}"
+    );
+    assert_eq!(resume_payload["claimed"], false);
+    assert_eq!(
+        resume_payload["active_step"]["human_feedback"],
+        "Please add a doc comment to greet()"
+    );
+    assert!(resume_payload["rendered_context"]
+        .as_str()
+        .unwrap_or("")
+        .contains("Please add a doc comment to greet()"));
+
+    // 7. MCP resources/read & prompts/get work natively
+    let res_read = rpc_call(
+        &mut state,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "resources/read",
+            "params": { "uri": "ultron://active-step" }
+        }),
+    );
+    assert!(res_read["result"]["contents"][0]["text"]
+        .as_str()
+        .unwrap_or("")
+        .contains("Please add a doc comment to greet()"));
+
+    let prompt_get = rpc_call(
+        &mut state,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "prompts/get",
+            "params": { "name": "work_next_step", "arguments": {} }
+        }),
+    );
+    assert!(prompt_get["result"]["messages"][0]["content"]["text"]
+        .as_str()
+        .unwrap_or("")
+        .contains("start_next_step"));
+
+    // 8. Auto-loaded client rule syncing preserves existing CLAUDE.md and is idempotent
+    fs::write(repo.path().join("CLAUDE.md"), "# Existing Team Rules\n").unwrap();
+    let synced_1 = McpInstaller::sync_client_instructions("claude-code", repo.path()).unwrap();
+    assert!(synced_1.iter().any(|p| p.ends_with("CLAUDE.md")));
+    let _ = McpInstaller::sync_client_instructions("claude-code", repo.path()).unwrap();
+    let claude_md = fs::read_to_string(repo.path().join("CLAUDE.md")).unwrap();
+    assert!(claude_md.contains("# Existing Team Rules"));
+    assert_eq!(claude_md.matches("<!-- ultron:start -->").count(), 1);
+
+    let cursor_synced = McpInstaller::sync_client_instructions("cursor", repo.path()).unwrap();
+    assert!(cursor_synced
+        .iter()
+        .any(|p| p.ends_with(".cursor/rules/ultron.mdc")));
+    assert!(
+        fs::read_to_string(repo.path().join(".cursor/rules/ultron.mdc"))
+            .unwrap()
+            .contains("alwaysApply: true")
+    );
 }

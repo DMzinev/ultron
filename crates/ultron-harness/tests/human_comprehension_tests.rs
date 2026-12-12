@@ -89,6 +89,8 @@ fn sample_step() -> PlanStep {
         runner_pid: None,
         started_at: None,
         last_gate: None,
+        agent_summary: None,
+        human_feedback: None,
         created_at: String::new(),
         updated_at: String::new(),
     }

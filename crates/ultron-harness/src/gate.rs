@@ -1,10 +1,8 @@
 //! Deterministic pre-write / pre-merge guardrail gate engine.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::Read;
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
 
 use globset::GlobSet;
 use petgraph::visit::EdgeRef;
@@ -321,49 +319,17 @@ fn run_verification_command(
         c.args(["-c", cmd]);
         c
     };
+    command.current_dir(repo_root);
 
-    let mut child = command
-        .current_dir(repo_root)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-
-    let start = Instant::now();
-    let timeout = Duration::from_secs(timeout_secs.max(1));
-    let mut timed_out = false;
-
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break Some(status);
-        }
-        if start.elapsed() >= timeout {
-            timed_out = true;
-            let _ = child.kill();
-            let _ = child.wait();
-            break None;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    };
-
-    let mut combined = String::new();
-    if let Some(mut stdout) = child.stdout.take() {
-        let mut buf = String::new();
-        let _ = stdout.read_to_string(&mut buf);
-        combined.push_str(&buf);
+    let out = crate::runner::run_process_with_timeout(command, None, timeout_secs, |_| {})?;
+    let mut combined = out.stdout;
+    if !combined.is_empty() && !out.stderr.is_empty() {
+        combined.push('\n');
     }
-    if let Some(mut stderr) = child.stderr.take() {
-        let mut buf = String::new();
-        let _ = stderr.read_to_string(&mut buf);
-        if !combined.is_empty() && !buf.is_empty() {
-            combined.push('\n');
-        }
-        combined.push_str(&buf);
-    }
+    combined.push_str(&out.stderr);
 
     let tail = crate::runner::tail_output(&combined);
-
-    let exit_code = status.and_then(|s| s.code());
-    Ok((exit_code, tail, timed_out))
+    Ok((out.exit_code, tail, out.timed_out))
 }
 
 fn check_boundaries(

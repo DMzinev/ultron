@@ -10,9 +10,9 @@ use clap::{Parser, Subcommand};
 
 use commands::{
     handle_abort, handle_approve, handle_blast_radius, handle_connect, handle_context, handle_gate,
-    handle_hook, handle_init, handle_mcp, handle_plan_add, handle_plan_approve, handle_plan_list,
-    handle_plan_show, handle_rollback, handle_run, handle_scan, handle_status, handle_ui,
-    handle_vision,
+    handle_hook, handle_init, handle_mcp, handle_plan_add, handle_plan_approve,
+    handle_plan_feedback, handle_plan_list, handle_plan_show, handle_rollback, handle_run,
+    handle_scan, handle_status, handle_ui, handle_vision, ExitCodeError,
 };
 use ultron_core::normalize_repo_root;
 
@@ -258,6 +258,14 @@ enum PlanAction {
         #[arg(long)]
         json: bool,
     },
+    /// Send human review feedback on an active or gated step for the coding agent to address
+    Feedback {
+        step_id: String,
+        /// Requested changes for the coding agent
+        message: String,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -271,6 +279,18 @@ pub enum HookAction {
 }
 
 fn main() -> Result<()> {
+    match run_cli() {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            if let Some(exit) = err.downcast_ref::<ExitCodeError>() {
+                std::process::exit(exit.0);
+            }
+            Err(err)
+        }
+    }
+}
+
+fn run_cli() -> Result<()> {
     let cli = Cli::parse();
     let raw_root = cli
         .path
@@ -308,6 +328,11 @@ fn main() -> Result<()> {
                     PlanAction::Approve { step_id, json } => {
                         handle_plan_approve(&root, &step_id, json)?
                     }
+                    PlanAction::Feedback {
+                        step_id,
+                        message,
+                        json,
+                    } => handle_plan_feedback(&root, &step_id, &message, json)?,
                 },
                 Commands::Context {
                     target,

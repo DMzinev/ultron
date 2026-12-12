@@ -59,9 +59,41 @@ impl SqliteStore {
         Ok(())
     }
 
+    pub(crate) fn lock_conn(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// Lightweight revision fingerprint for live UI/client sync without rescanning files.
+    pub fn state_revision(&self, repo_id: &str) -> Result<String> {
+        let conn = self.lock_conn();
+        let vision_sig: String = conn
+            .query_row(
+                "SELECT COALESCE(content_hash, '') || ':' || COALESCE(locked, 0) || ':' || COALESCE(updated_at, '') FROM visions WHERE repo_id = ?1",
+                [repo_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or_default();
+        let (step_count, step_updated): (i64, String) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM steps WHERE repo_id = ?1",
+            [repo_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let telemetry_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM telemetry_events WHERE repo_id = ?1",
+            [repo_id],
+            |row| row.get(0),
+        )?;
+        Ok(format!(
+            "{vision_sig}|{step_count}:{step_updated}|{telemetry_count}"
+        ))
+    }
+
     /// List applied schema migration versions in ascending order.
     pub fn applied_migration_versions(&self) -> Result<Vec<i64>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let mut stmt =
             conn.prepare("SELECT version FROM schema_migrations ORDER BY version ASC")?;
         let rows = stmt.query_map([], |row| row.get(0))?;
@@ -74,7 +106,7 @@ impl SqliteStore {
 
     /// Check whether a table exists in the database schema.
     pub fn table_exists(&self, table_name: &str) -> Result<bool> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let count: i64 = conn.query_row(
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
             [table_name],
@@ -92,7 +124,7 @@ impl SqliteStore {
         health_score: f64,
         graph: &SystemGraph,
     ) -> Result<()> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
         let now = chrono::Utc::now().to_rfc3339();
 
@@ -175,7 +207,7 @@ impl SqliteStore {
 
     /// Load a complete SystemGraph snapshot by RunId.
     pub fn load_graph_snapshot(&self, run_id: &RunId) -> Result<SystemGraph> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let mut graph = SystemGraph::new();
 
         {
@@ -267,7 +299,7 @@ impl SqliteStore {
     /// Load the most recently saved SystemGraph snapshot for `repo_id`, if any.
     pub fn load_latest_graph(&self, repo_id: &str) -> Result<Option<SystemGraph>> {
         let latest_run: Option<String> = {
-            let conn = self.conn.lock().unwrap();
+            let conn = self.lock_conn();
             conn.query_row(
                 "SELECT id FROM analysis_runs WHERE repository_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1",
                 [repo_id],

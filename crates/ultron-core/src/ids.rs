@@ -133,3 +133,29 @@ pub fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
 pub fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
     path
 }
+
+/// Compute lowercase hex SHA-256 digest of a byte slice.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+/// Deterministic repository ID computed from the canonical POSIX-normalized repo root path.
+pub fn repo_id_for_root(repo_root: &Path) -> String {
+    let canonical = normalize_repo_root(repo_root);
+    let posix = canonical.to_string_lossy().replace('\\', "/");
+    let trimmed = posix.trim_end_matches('/');
+    let key = if cfg!(windows) {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.to_string()
+    };
+    sha256_hex(key.as_bytes())
+}

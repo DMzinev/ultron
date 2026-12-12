@@ -172,6 +172,8 @@ fn setup_workspace() -> (TempDir, SystemGraph, VisionDoc, PlanStep) {
         runner_pid: None,
         started_at: None,
         last_gate: None,
+        agent_summary: None,
+        human_feedback: None,
         created_at: "2026-12-08T00:00:00Z".into(),
         updated_at: "2026-12-08T00:00:00Z".into(),
     };

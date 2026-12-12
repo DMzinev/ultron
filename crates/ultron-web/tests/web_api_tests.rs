@@ -829,3 +829,126 @@ fn test_embedded_spa_lean_zero_jargon_and_zero_game_assets() {
         "embedded SPA total line count ({total_lines}) must be strictly < 1200"
     );
 }
+
+#[tokio::test]
+async fn test_web_revision_feedback_and_honest_direct_mode_accept_discard() {
+    let temp = TempRepo::new("direct-feedback");
+    let repo = temp.path();
+    init_rust_git_repo(repo);
+    write_starter_vision(repo);
+
+    let (base, server) = spawn_test_server(repo).await;
+    let client = reqwest::Client::new();
+
+    // Lock vision
+    let lock_resp = client
+        .post(format!("{base}/api/v1/vision/lock"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(lock_resp.status(), StatusCode::OK);
+
+    let rev_before: Value = client
+        .get(format!("{base}/api/v1/revision"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Create & approve a step
+    let created: PlanStep = client
+        .post(format!("{base}/api/v1/steps"))
+        .json(&json!({
+            "id": "step-direct",
+            "title": "Update greet directly",
+            "intent": "Return 99 from greet()",
+            "allowed_files": ["src/lib.rs"],
+            "verify_cmd": ""
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    client
+        .post(format!("{base}/api/v1/steps/{}/approve-plan", created.id))
+        .send()
+        .await
+        .unwrap();
+
+    let rev_after: Value = client
+        .get(format!("{base}/api/v1/revision"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_ne!(rev_before["revision"], rev_after["revision"]);
+
+    // Simulate MCP Direct-mode claim + edit + gate
+    {
+        let store = SqliteStore::open(repo.join(".ultron/harness.db")).unwrap();
+        let rid = repo_id_for_root(repo);
+        store
+            .start_step(
+                &rid,
+                &created.id,
+                ultron_core::ExecutionMode::Direct,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+    }
+    fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn greet() -> i32 {\n    99\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn test_greet() {\n        assert_eq!(super::greet(), 99);\n    }\n}\n",
+    )
+    .unwrap();
+    // Unrelated untracked user file that must NEVER be touched by direct-mode rollback/merge
+    fs::write(repo.join("NOTES.txt"), "user personal notes\n").unwrap();
+
+    let gate_resp = client
+        .post(format!("{base}/api/v1/steps/{}/gate", created.id))
+        .json(&json!({ "run_verify_cmd": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gate_resp.status(), StatusCode::OK);
+
+    // Human requests changes via feedback endpoint
+    let fb_resp = client
+        .post(format!("{base}/api/v1/steps/{}/feedback", created.id))
+        .json(&json!({ "feedback": "Keep return value at 42 instead" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fb_resp.status(), StatusCode::OK);
+    let fb_step: PlanStep = fb_resp.json().await.unwrap();
+    assert_eq!(fb_step.status, StepStatus::Running);
+    assert_eq!(
+        fb_step.human_feedback.as_deref(),
+        Some("Keep return value at 42 instead")
+    );
+
+    // Direct-mode Discard honestly reverts src/lib.rs back to HEAD without touching NOTES.txt
+    let rb_resp = client
+        .post(format!("{base}/api/v1/steps/{}/rollback", created.id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rb_resp.status(), StatusCode::OK);
+    let restored = fs::read_to_string(repo.join("src/lib.rs")).unwrap();
+    assert!(restored.contains("42"));
+    assert!(!restored.contains("99"));
+    assert_eq!(
+        fs::read_to_string(repo.join("NOTES.txt")).unwrap(),
+        "user personal notes\n"
+    );
+
+    server.abort();
+}

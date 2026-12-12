@@ -68,7 +68,7 @@ fn test_migrations_v1_through_v4_idempotent() {
     let store2 = SqliteStore::open(&db_path).unwrap();
 
     let versions = store2.applied_migration_versions().unwrap();
-    assert_eq!(versions, vec![1, 2, 3, 4]);
+    assert_eq!(versions, vec![1, 2, 3, 4, 5]);
 
     assert!(store2.table_exists("repositories").unwrap());
     assert!(store2.table_exists("visions").unwrap());

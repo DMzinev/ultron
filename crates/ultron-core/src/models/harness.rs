@@ -28,6 +28,22 @@ pub struct VisionDoc {
     pub content_hash: String,
 }
 
+impl VisionDoc {
+    /// Construct an empty, unlocked `VisionDoc` fallback for uninitialized repositories.
+    pub fn empty() -> Self {
+        Self {
+            summary: String::new(),
+            goals: Vec::new(),
+            non_goals: Vec::new(),
+            decisions: Vec::new(),
+            rules: Vec::new(),
+            locked: false,
+            dirty: false,
+            content_hash: String::new(),
+        }
+    }
+}
+
 /// Lifecycle state of a sequential plan step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum StepStatus {
@@ -139,8 +155,43 @@ pub struct PlanStep {
     pub runner_pid: Option<u32>,
     pub started_at: Option<String>,
     pub last_gate: Option<GateVerdict>,
+    #[serde(default)]
+    pub agent_summary: Option<String>,
+    #[serde(default)]
+    pub human_feedback: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+impl PlanStep {
+    /// Construct an ephemeral ad-hoc step for one-off context compilation or diff validation.
+    pub fn ad_hoc(allowed_files: Vec<String>, budget: usize) -> Self {
+        Self {
+            id: "ad-hoc".to_string(),
+            seq: 0,
+            title: "Ad-hoc context".to_string(),
+            intent: "Inspect surgical context".to_string(),
+            allowed_files: allowed_files
+                .into_iter()
+                .map(|p| PosixPath::new(p).as_str().to_string())
+                .collect(),
+            forbidden_files: Vec::new(),
+            acceptance_criteria: Vec::new(),
+            verify_cmd: None,
+            token_budget: budget,
+            status: StepStatus::Draft,
+            execution_mode: ExecutionMode::Direct,
+            worktree_branch: None,
+            worktree_path: None,
+            runner_pid: None,
+            started_at: None,
+            last_gate: None,
+            agent_summary: None,
+            human_feedback: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
 }
 
 /// Measured context compression and gate outcome event.
@@ -237,6 +288,8 @@ mod tests {
             runner_pid: Some(4242),
             started_at: Some("2026-12-08T00:00:00Z".into()),
             last_gate: Some(verdict),
+            agent_summary: Some("Extracted signatures".into()),
+            human_feedback: None,
             created_at: "2026-12-08T00:00:00Z".into(),
             updated_at: "2026-12-08T00:01:00Z".into(),
         };

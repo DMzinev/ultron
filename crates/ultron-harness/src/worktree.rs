@@ -426,6 +426,127 @@ impl WorktreeManager {
         let _ = run_git(&self.repo_root, &["worktree", "prune"]);
         Ok(())
     }
+
+    /// Honestly commit only the touched files for a `Direct`-mode step inside a Git repository.
+    ///
+    /// Returns `Ok(true)` if a commit was created, or `Ok(false)` if the folder is not a Git repo
+    /// with a valid `HEAD` or there are no uncommitted changes left for `touched_files`.
+    pub fn commit_direct_step_files(
+        &self,
+        touched_files: &[ultron_core::PosixPath],
+        commit_msg: &str,
+        no_verify: bool,
+    ) -> Result<bool> {
+        if touched_files.is_empty()
+            || ensure_git_repo(&self.repo_root).is_err()
+            || ensure_head_exists(&self.repo_root).is_err()
+        {
+            return Ok(false);
+        }
+
+        let safe_paths: Vec<&str> = touched_files
+            .iter()
+            .map(ultron_core::PosixPath::as_str)
+            .filter(|p| is_safe_repo_rel_path(p))
+            .collect();
+        if safe_paths.is_empty() {
+            return Ok(false);
+        }
+
+        let mut add_args = vec!["add", "-A", "--"];
+        add_args.extend(safe_paths.iter().copied());
+        let add_out = run_git(&self.repo_root, &add_args)?;
+        if !add_out.status.success() {
+            let stderr = String::from_utf8_lossy(&add_out.stderr);
+            return Err(HarnessError::Git(format!(
+                "git add for direct step failed: {}",
+                stderr.trim()
+            )));
+        }
+
+        let mut diff_args = vec!["diff", "--cached", "--quiet", "--"];
+        diff_args.extend(safe_paths.iter().copied());
+        let staged = run_git(&self.repo_root, &diff_args)?;
+        if staged.status.success() {
+            return Ok(false);
+        }
+
+        let mut commit_args = vec!["commit", "-m", commit_msg];
+        if no_verify {
+            commit_args.push("--no-verify");
+        }
+        commit_args.push("--");
+        commit_args.extend(safe_paths.iter().copied());
+        let commit_out = run_git(&self.repo_root, &commit_args)?;
+        if !commit_out.status.success() {
+            let stderr = String::from_utf8_lossy(&commit_out.stderr);
+            return Err(HarnessError::Git(format!(
+                "git commit for direct step failed: {}",
+                stderr.trim()
+            )));
+        }
+        Ok(true)
+    }
+
+    /// Safely revert only the step's touched files in `Direct` mode without affecting unrelated
+    /// working tree edits: tracked files are restored from `HEAD` and newly created untracked files
+    /// are deleted.
+    pub fn revert_direct_step_files(
+        &self,
+        touched_files: &[ultron_core::PosixPath],
+    ) -> Result<usize> {
+        if touched_files.is_empty()
+            || ensure_git_repo(&self.repo_root).is_err()
+            || ensure_head_exists(&self.repo_root).is_err()
+        {
+            return Ok(0);
+        }
+
+        let mut reverted = 0usize;
+        for file in touched_files {
+            let rel = file.as_str();
+            if !is_safe_repo_rel_path(rel) {
+                continue;
+            }
+            let spec = format!("HEAD:{rel}");
+            let in_head = run_git(&self.repo_root, &["cat-file", "-e", &spec])
+                .is_ok_and(|o| o.status.success());
+            if in_head {
+                let _ = run_git(&self.repo_root, &["reset", "-q", "HEAD", "--", rel]);
+                let out = run_git(&self.repo_root, &["checkout", "HEAD", "--", rel])?;
+                if !out.status.success() {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    return Err(HarnessError::Git(format!(
+                        "git checkout HEAD -- {rel} failed: {}",
+                        stderr.trim()
+                    )));
+                }
+                reverted += 1;
+            } else {
+                let _ = run_git(&self.repo_root, &["reset", "-q", "HEAD", "--", rel]);
+                let abs = self.repo_root.join(file.to_path_buf());
+                if abs.is_file() {
+                    std::fs::remove_file(&abs)?;
+                    reverted += 1;
+                }
+            }
+        }
+        Ok(reverted)
+    }
+}
+
+fn is_safe_repo_rel_path(rel: &str) -> bool {
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.contains('\\')
+        || rel == ".ultron"
+        || rel.starts_with(".ultron/")
+    {
+        return false;
+    }
+    Path::new(rel)
+        .components()
+        .all(|c| matches!(c, std::path::Component::Normal(_)))
 }
 
 #[cfg(test)]

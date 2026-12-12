@@ -23,7 +23,7 @@ const STEP_SELECT_COLS: &str = r#"
     id, seq, title, intent, allowed_files_json, forbidden_files_json,
     acceptance_criteria_json, verify_cmd, token_budget, status, execution_mode,
     worktree_branch, worktree_path, runner_pid, started_at, last_gate_json,
-    created_at, updated_at
+    agent_summary, human_feedback, created_at, updated_at
 "#;
 
 fn normalize_glob_list(items: Vec<String>) -> Vec<String> {
@@ -83,15 +83,17 @@ fn map_step_row(row: &Row<'_>) -> rusqlite::Result<PlanStep> {
         runner_pid: runner_pid_i64.map(|p| p as u32),
         started_at: row.get(14)?,
         last_gate,
-        created_at: row.get(16)?,
-        updated_at: row.get(17)?,
+        agent_summary: row.get(16)?,
+        human_feedback: row.get(17)?,
+        created_at: row.get(18)?,
+        updated_at: row.get(19)?,
     })
 }
 
 impl SqliteStore {
     /// Create a new `Draft` plan step for `repo_id`.
     pub fn create_step(&self, repo_id: &str, input: NewStep) -> Result<PlanStep> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
 
         let next_seq: i64 = tx.query_row(
@@ -122,6 +124,8 @@ impl SqliteStore {
             runner_pid: None,
             started_at: None,
             last_gate: None,
+            agent_summary: None,
+            human_feedback: None,
             created_at: now.clone(),
             updated_at: now,
         };
@@ -131,8 +135,8 @@ impl SqliteStore {
                 id, repo_id, seq, title, intent, allowed_files_json, forbidden_files_json,
                 acceptance_criteria_json, verify_cmd, token_budget, status, execution_mode,
                 worktree_branch, worktree_path, runner_pid, started_at, last_gate_json,
-                created_at, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL, NULL, NULL, NULL, NULL, ?13, ?14)"#,
+                agent_summary, human_feedback, created_at, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?13, ?14)"#,
             params![
                 step.id,
                 repo_id,
@@ -157,7 +161,7 @@ impl SqliteStore {
 
     /// List all plan steps for `repo_id` ordered by sequence number.
     pub fn list_steps(&self, repo_id: &str) -> Result<Vec<PlanStep>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let sql = format!(
             "SELECT {STEP_SELECT_COLS} FROM steps WHERE repo_id = ?1 ORDER BY seq ASC, created_at ASC"
         );
@@ -172,15 +176,25 @@ impl SqliteStore {
 
     /// Fetch a step by ID.
     pub fn get_step(&self, step_id: &str) -> Result<Option<PlanStep>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let sql = format!("SELECT {STEP_SELECT_COLS} FROM steps WHERE id = ?1");
         let step = conn.query_row(&sql, [step_id], map_step_row).optional()?;
         Ok(step)
     }
 
+    /// Fetch a step by `(repo_id, step_id)` using a direct indexed query.
+    pub fn get_step_for_repo(&self, repo_id: &str, step_id: &str) -> Result<Option<PlanStep>> {
+        let conn = self.lock_conn();
+        let sql = format!("SELECT {STEP_SELECT_COLS} FROM steps WHERE id = ?1 AND repo_id = ?2");
+        let step = conn
+            .query_row(&sql, params![step_id, repo_id], map_step_row)
+            .optional()?;
+        Ok(step)
+    }
+
     /// Fetch the single active (`running` or `gated`) step for `repo_id`, if any.
     pub fn get_active_step(&self, repo_id: &str) -> Result<Option<PlanStep>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let sql = format!(
             "SELECT {STEP_SELECT_COLS} FROM steps WHERE repo_id = ?1 AND status IN ('running', 'gated') LIMIT 1"
         );
@@ -190,7 +204,7 @@ impl SqliteStore {
 
     /// Transition `Draft -> Approved`.
     pub fn approve_step_plan(&self, step_id: &str) -> Result<PlanStep> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
         let step = fetch_step_by_id(&tx, step_id)?;
         if step.status != StepStatus::Draft {
@@ -221,7 +235,7 @@ impl SqliteStore {
         worktree_path: Option<&str>,
         runner_pid: Option<u32>,
     ) -> Result<PlanStep> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
         let step = fetch_step_for_repo(&tx, repo_id, step_id)?;
         if !matches!(step.status, StepStatus::Approved | StepStatus::Gated) {
@@ -277,9 +291,35 @@ impl SqliteStore {
         Ok(updated)
     }
 
+    /// Update the live child runner PID for an active `Running` step.
+    pub fn update_step_runner_pid(
+        &self,
+        repo_id: &str,
+        step_id: &str,
+        runner_pid: Option<u32>,
+    ) -> Result<()> {
+        let conn = self.lock_conn();
+        let now = chrono::Utc::now().to_rfc3339();
+        conn.execute(
+            "UPDATE steps SET runner_pid = ?1, updated_at = ?2 WHERE id = ?3 AND repo_id = ?4",
+            params![runner_pid.map(i64::from), now, step_id, repo_id],
+        )?;
+        Ok(())
+    }
+
     /// Transition `Running | Gated -> Gated` with persisted `GateVerdict`.
     pub fn mark_step_gated(&self, step_id: &str, verdict: &GateVerdict) -> Result<PlanStep> {
-        let mut conn = self.conn.lock().unwrap();
+        self.mark_step_gated_with_summary(step_id, verdict, None)
+    }
+
+    /// Transition `Running | Gated -> Gated` with persisted `GateVerdict` and optional agent summary.
+    pub fn mark_step_gated_with_summary(
+        &self,
+        step_id: &str,
+        verdict: &GateVerdict,
+        agent_summary: Option<&str>,
+    ) -> Result<PlanStep> {
+        let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
         let step = fetch_step_by_id(&tx, step_id)?;
         if !matches!(step.status, StepStatus::Running | StepStatus::Gated) {
@@ -292,20 +332,78 @@ impl SqliteStore {
 
         let now = chrono::Utc::now().to_rfc3339();
         let verdict_json = serde_json::to_string(verdict)?;
+        let cleaned_summary = agent_summary
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or(step.agent_summary);
+        // Clear previous human_feedback when a fresh gated submission arrives.
         tx.execute(
             r#"UPDATE steps
-               SET status = ?1, last_gate_json = ?2, runner_pid = NULL, updated_at = ?3
-               WHERE id = ?4"#,
-            params![StepStatus::Gated.as_str(), verdict_json, now, step_id],
+               SET status = ?1,
+                   last_gate_json = ?2,
+                   agent_summary = ?3,
+                   human_feedback = NULL,
+                   runner_pid = NULL,
+                   updated_at = ?4
+               WHERE id = ?5"#,
+            params![
+                StepStatus::Gated.as_str(),
+                verdict_json,
+                cleaned_summary,
+                now,
+                step_id
+            ],
         )?;
         let updated = fetch_step_by_id(&tx, step_id)?;
         tx.commit()?;
         Ok(updated)
     }
 
+    /// Persist human review feedback on an active (`Gated` or `Running`) step and move it to
+    /// `Running` so the coding agent receives the requested changes on its next MCP call.
+    pub fn request_step_changes(
+        &self,
+        repo_id: &str,
+        step_id: &str,
+        feedback: &str,
+    ) -> Result<PlanStep> {
+        let trimmed = feedback.trim();
+        if trimmed.is_empty() {
+            return Err(StoreError::InvalidStepTransition(
+                "feedback cannot be empty when requesting changes".to_string(),
+            ));
+        }
+
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        let step = fetch_step_for_repo(&tx, repo_id, step_id)?;
+        if !matches!(step.status, StepStatus::Gated | StepStatus::Running) {
+            return Err(StoreError::InvalidStepTransition(format!(
+                "cannot request changes on step '{}' from status '{}' (expected 'gated' or 'running')",
+                step_id,
+                step.status.as_str()
+            )));
+        }
+
+        let now = chrono::Utc::now().to_rfc3339();
+        tx.execute(
+            r#"UPDATE steps
+               SET status = ?1,
+                   human_feedback = ?2,
+                   runner_pid = NULL,
+                   updated_at = ?3
+               WHERE id = ?4 AND repo_id = ?5"#,
+            params![StepStatus::Running.as_str(), trimmed, now, step_id, repo_id],
+        )?;
+        let updated = fetch_step_for_repo(&tx, repo_id, step_id)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
     /// Transition `Gated -> Merged`.
     pub fn mark_step_merged(&self, step_id: &str) -> Result<PlanStep> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
         let step = fetch_step_by_id(&tx, step_id)?;
         if step.status != StepStatus::Gated {
@@ -318,7 +416,7 @@ impl SqliteStore {
 
         let now = chrono::Utc::now().to_rfc3339();
         tx.execute(
-            "UPDATE steps SET status = ?1, runner_pid = NULL, updated_at = ?2 WHERE id = ?3",
+            "UPDATE steps SET status = ?1, runner_pid = NULL, human_feedback = NULL, updated_at = ?2 WHERE id = ?3",
             params![StepStatus::Merged.as_str(), now, step_id],
         )?;
         let updated = fetch_step_by_id(&tx, step_id)?;
@@ -328,7 +426,7 @@ impl SqliteStore {
 
     /// Transition `Gated | Running -> RolledBack` and clear worktree/runner metadata.
     pub fn mark_step_rolled_back(&self, step_id: &str) -> Result<PlanStep> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
         let step = fetch_step_by_id(&tx, step_id)?;
         if !matches!(step.status, StepStatus::Gated | StepStatus::Running) {
@@ -346,6 +444,7 @@ impl SqliteStore {
                    runner_pid = NULL,
                    worktree_branch = NULL,
                    worktree_path = NULL,
+                   human_feedback = NULL,
                    updated_at = ?2
                WHERE id = ?3"#,
             params![StepStatus::RolledBack.as_str(), now, step_id],
@@ -357,7 +456,7 @@ impl SqliteStore {
 
     /// Recover a stuck/crashed `Running` step back to `Approved`, clearing runtime metadata.
     pub fn abort_active_step(&self, repo_id: &str, step_id: Option<&str>) -> Result<PlanStep> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
 
         let target = match step_id {
@@ -411,7 +510,7 @@ impl SqliteStore {
         forbidden_files: Vec<String>,
         verify_cmd: Option<String>,
     ) -> Result<PlanStep> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
         let step = fetch_step_for_repo(&tx, repo_id, step_id)?;
         if step.status != StepStatus::Draft {
@@ -452,7 +551,7 @@ impl SqliteStore {
 
     /// Delete an existing `Draft` step for `repo_id`.
     pub fn delete_draft_step(&self, repo_id: &str, step_id: &str) -> Result<()> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
         let step = fetch_step_for_repo(&tx, repo_id, step_id)?;
         if step.status != StepStatus::Draft {

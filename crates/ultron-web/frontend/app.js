@@ -11,6 +11,7 @@ const state = {
   editingStepId: null,
   reviewStepId: null,
   reviewDiff: null,
+  revision: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -296,13 +297,15 @@ function renderReview() {
   const kind = normStatus(step.status);
   const diffData = state.reviewDiff && state.reviewDiff.step_id === step.id ? state.reviewDiff : null;
   const runners = (state.status?.runners || []).filter((r) => r.name !== "packet" && r.allow_auto_edit);
+  const hasConnectedClient = (state.integrations?.clients || []).some((c) => c.connected);
   let actionBar = "";
 
   if (kind === "approved") {
     const runnerSel = runners.length > 0
       ? `<select id="runnerPick">${runners.map((r) => `<option value="${esc(r.name)}">${esc(r.name)}</option>`).join("")}</select><button type="button" class="btn primary" data-run-step="${esc(step.id)}">Run step</button>`
       : "";
-    actionBar = `<button type="button" class="btn primary" id="copyAgentPromptBtn">Copy prompt for AI</button>${runnerSel}`;
+    const fallbackCopy = hasConnectedClient ? "" : `<button type="button" class="btn primary" id="copyAgentPromptBtn">Copy prompt for AI</button>`;
+    actionBar = `${runnerSel}${fallbackCopy}`;
   } else if (kind === "running") {
     actionBar = `
       <button type="button" class="btn primary" data-check-step="${esc(step.id)}">Check changes</button>
@@ -315,6 +318,21 @@ function renderReview() {
       <button type="button" class="btn secondary" data-check-step="${esc(step.id)}">Check again</button>
       <button type="button" class="btn danger" data-discard-step="${esc(step.id)}">Discard changes</button>`;
   }
+
+  const liveBanner = kind === "approved" && hasConnectedClient
+    ? `<div class="step-card"><strong>Ready for your connected AI assistant</strong><div class="muted small">Your assistant can pick up this step directly through Ultron — no copy-paste needed. This view refreshes live as it works.</div></div>`
+    : "";
+  const summaryHtml = step.agent_summary
+    ? `<div class="step-card"><strong>AI summary</strong><div>${esc(step.agent_summary)}</div></div>`
+    : "";
+  const feedbackNotice = step.human_feedback
+    ? `<div class="warn-banner"><strong>Requested changes sent to AI:</strong> ${esc(step.human_feedback)}</div>`
+    : "";
+  const feedbackFormHtml = (kind === "gated" || kind === "running") ? `
+    <form class="row" data-feedback-form="${esc(step.id)}">
+      <input name="feedback" type="text" placeholder="Ask AI to adjust something (sent directly through Ultron)..." required>
+      <button type="submit" class="btn secondary small-btn">Request changes</button>
+    </form>` : "";
 
   const checks = diffData?.plain_checks || [];
   const checksHtml = checks.length === 0 ? "" : `
@@ -339,10 +357,13 @@ function renderReview() {
     </div>`;
 
   const promptHtml = diffData?.agent_prompt ? `
-    <div>
-      <div class="row between"><strong>Prompt for AI assistant</strong><button type="button" class="btn secondary small-btn" id="copyPromptInlineBtn">Copy prompt</button></div>
-      <pre class="code-box">${esc(diffData.agent_prompt)}</pre>
-    </div>` : "";
+    <details>
+      <summary>Manual prompt fallback (for unconnected chat tools)</summary>
+      <div class="stack drawer-body">
+        <div class="row between"><span class="muted small">Only needed if your assistant isn't connected via MCP.</span><button type="button" class="btn secondary small-btn" id="copyPromptInlineBtn">Copy prompt</button></div>
+        <pre class="code-box">${esc(diffData.agent_prompt)}</pre>
+      </div>
+    </details>` : "";
 
   body.innerHTML = `
     <div class="row between">
@@ -350,7 +371,11 @@ function renderReview() {
       <div class="row">${actionBar}</div>
     </div>
     <p class="muted">${esc(step.intent)}</p>
+    ${liveBanner}
+    ${feedbackNotice}
+    ${summaryHtml}
     ${checksHtml}
+    ${feedbackFormHtml}
     ${changesHtml}
     <details><summary>Inspect code diff</summary>${renderDiffText(diffData?.diff || "")}</details>
     ${promptHtml}`;
@@ -384,8 +409,12 @@ function renderRules() {
   if (intl) {
     $("clientsList").innerHTML = (intl.clients || []).map((c) => `
       <div class="row between">
-        <div><strong>${esc(c.label)}</strong> <span class="muted small">${esc(c.config_path)}</span></div>
-        <button type="button" class="btn ${c.connected ? "secondary" : "primary"} small-btn" data-connect-client="${esc(c.id)}">
+        <div>
+          <strong>${esc(c.label)}</strong>
+          <span class="pill neutral">${c.global ? "Global" : "Project"}</span>
+          <span class="muted small">${esc(c.config_path)}</span>
+        </div>
+        <button type="button" class="btn ${c.connected ? "secondary" : "primary"} small-btn" data-connect-client="${esc(c.id)}" data-global="${c.global ? "true" : "false"}">
           ${c.connected ? "Reconnect" : "Connect"}
         </button>
       </div>`).join("");
@@ -427,6 +456,7 @@ async function refreshAll() {
     api("/api/v1/integrations").catch(() => null),
   ]);
   state.status = status;
+  state.revision = status.revision || null;
   state.codebase = codebase;
   state.vision = vision;
   state.steps = steps;
@@ -548,6 +578,22 @@ $("manualStepForm").addEventListener("submit", async (e) => {
 });
 
 document.addEventListener("submit", async (e) => {
+  const feedbackId = e.target.dataset.feedbackForm;
+  if (feedbackId) {
+    e.preventDefault();
+    const feedback = String(new FormData(e.target).get("feedback") || "").trim();
+    if (!feedback) return;
+    try {
+      await api(`/api/v1/steps/${encodeURIComponent(feedbackId)}/feedback`, {
+        method: "POST",
+        body: JSON.stringify({ feedback }),
+      });
+      await refreshAll();
+      showToast("Feedback saved — your AI assistant will receive it on its next Ultron check.");
+    } catch (err) { showToast(err.message, true); }
+    return;
+  }
+
   const id = e.target.dataset.editForm;
   if (!id) return;
   e.preventDefault();
@@ -625,11 +671,25 @@ document.addEventListener("click", async (e) => {
       const idx = Number(t.dataset.rmRule);
       await saveRulesDoc((d) => { d.rules.splice(idx, 1); }, "Rule removed.");
     } else if (t.dataset.connectClient) {
-      const out = await api("/api/v1/connect", { method: "POST", body: JSON.stringify({ client: t.dataset.connectClient, global: false, sync_instructions: true }) });
+      const global = t.dataset.global === "true";
+      const out = await api("/api/v1/connect", { method: "POST", body: JSON.stringify({ client: t.dataset.connectClient, global, sync_instructions: true }) });
       await refreshAll();
-      showToast(`Connected ${out.client} cleanly.`);
+      const extra = (out.synced_instruction_files || []).length > 1 ? " & synced auto-loaded rules" : "";
+      showToast(`Connected ${out.client}${extra}.`);
     }
   } catch (err) { showToast(err.message, true); }
 });
+
+setInterval(async () => {
+  if (document.hidden || state.editingStepId) return;
+  const activeTag = document.activeElement?.tagName;
+  if (activeTag === "INPUT" || activeTag === "TEXTAREA") return;
+  try {
+    const res = await api("/api/v1/revision");
+    if (state.revision && res.revision && res.revision !== state.revision) {
+      await refreshAll();
+    }
+  } catch {}
+}, 2500);
 
 refreshAll().catch((err) => showToast(err.message, true));

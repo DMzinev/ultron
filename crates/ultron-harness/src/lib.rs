@@ -10,6 +10,7 @@ pub mod hook;
 pub mod human;
 pub mod renderers;
 pub mod runner;
+pub mod workspace;
 pub mod worktree;
 
 pub use api_runner::{
@@ -33,5 +34,10 @@ pub use human::{
     ProposedStep,
 };
 pub use renderers::{format_structural_rule, render_packet, PacketFormat};
-pub use runner::{execute_runner, RunnerOutcome, RunnerRequest};
+pub use runner::{
+    execute_runner, execute_runner_with_pid_hook, RunnerOutcome, RunnerRequest, BUILTIN_CLI_RUNNERS,
+};
+pub use workspace::{
+    read_target_file_contents, step_diff_root, ClaimOutcome, GateStepOutcome, HarnessWorkspace,
+};
 pub use worktree::{ensure_ultron_git_exclude, StepWorktree, WorktreeManager};

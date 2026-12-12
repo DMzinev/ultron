@@ -128,28 +128,37 @@ ultron gate --staged --strict  # Promote heuristic warnings (breaking signatures
 
 ---
 
-## Universal MCP Connectivity
+## Universal MCP Connectivity (Zero Copy-Paste)
 
-Ultron exposes 7 harness tools over stdio JSON-RPC 2.0 (`ultron mcp`):
-`get_vision`, `list_steps`, `get_active_step`, `propose_plan`, `get_surgical_context`, `validate_diff`, and `record_step_result`.
+Ultron exposes **10 harness tools**, **4 live MCP resources** (`ultron://vision`, `ultron://active-step`, `ultron://status`, `ultron://codebase`), **3 MCP prompts** (`work_next_step`, `plan_feature`, `fix_step_feedback`), and native `initialize` server instructions over stdio JSON-RPC 2.0 (`ultron mcp`):
+
+- **1-call agent handoff:** `start_next_step` (checks locked vision, claims the next approved step or returns active human review feedback, and compiles surgical context + small target files)
+- **Codebase understanding & planning:** `get_vision`, `get_codebase_overview`, `get_blast_radius`, `list_steps`, `propose_plan` (supports explicit steps or plain-English `goal`)
+- **Live verification & review:** `get_active_step`, `get_surgical_context`, `validate_diff` (omit `diff_text` to check live workspace edits directly), and `record_step_result` (persists `agent_summary` and updates the Review UI live)
 
 Connect directly from the **Rules & AI Tools** tab in the UI, or via `ultron connect`:
 
-| Client | Scope | Command | Config Target |
-| :--- | :--- | :--- | :--- |
-| **Claude Code** | Repo-local | `ultron connect claude-code` | `.mcp.json` |
-| **Cursor** | Repo-local | `ultron connect cursor` | `.cursor/mcp.json` |
-| **Windsurf** | Repo-local | `ultron connect windsurf` | `.windsurf/mcp.json` |
-| **VS Code** | Repo-local | `ultron connect vscode` | `.vscode/mcp.json` |
-| **Codex CLI** | User-global (opt-in) | `ultron connect codex --global` | `~/.codex/config.toml` |
-| **Claude Desktop** | User-global (opt-in) | `ultron connect claude-desktop --global` | OS `claude_desktop_config.json` |
-| **Antigravity** | User-global (opt-in) | `ultron connect antigravity --global` | `~/.gemini/antigravity/mcp_config.json` |
-| **Grok Builder / Generic** | Printable snippet | `ultron connect grok` | Prints JSON snippet to stdout |
+| Client | Scope | Command | Config Target | Auto-Loaded Rules (`--sync-instructions`) |
+| :--- | :--- | :--- | :--- | :--- |
+| **Claude Code** | Repo-local | `ultron connect claude-code` | `.mcp.json` | `CLAUDE.md` |
+| **Cursor** | Repo-local | `ultron connect cursor` | `.cursor/mcp.json` | `.cursor/rules/ultron.mdc` |
+| **Windsurf** | Repo-local | `ultron connect windsurf` | `.windsurf/mcp.json` | `.windsurfrules` |
+| **VS Code** | Repo-local | `ultron connect vscode` | `.vscode/mcp.json` | `.github/copilot-instructions.md` |
+| **Codex CLI** | User-global (opt-in) | `ultron connect codex --global` | `~/.codex/config.toml` | `AGENTS.md` |
+| **Claude Desktop** | User-global (opt-in) | `ultron connect claude-desktop --global` | OS `claude_desktop_config.json` | `AGENTS.md` |
+| **Antigravity** | User-global (opt-in) | `ultron connect antigravity --global` | `~/.gemini/antigravity/mcp_config.json` | `AGENTS.md` |
+| **Grok Builder / Generic** | Printable snippet | `ultron connect grok` | Prints JSON snippet to stdout | `AGENTS.md` |
 
-Add `--sync-instructions` to generate `.ultron/HARNESS_INSTRUCTIONS.md` for agent onboarding:
+Add `--sync-instructions` to write both `.ultron/HARNESS_INSTRUCTIONS.md` and a delimited `<!-- ultron:start --> ... <!-- ultron:end -->` block into your coding tool's auto-loaded rules file (preserving existing rules):
 
 ```bash
 ultron connect all --sync-instructions
+```
+
+Send review feedback directly back to a connected coding agent from the **Review** tab (**Request changes**) or CLI:
+
+```bash
+ultron plan feedback step-1 "Add a doc comment and handle empty input"
 ```
 
 ---
@@ -158,12 +167,12 @@ ultron connect all --sync-instructions
 
 Ultron is a pure-Rust Cargo workspace organized into seven focused crates:
 
-- **`ultron-core`**: Pure domain models (`SystemGraph`, `PosixPath`, `VisionDoc`, `PlanStep`, `GateVerdict`, `TelemetryEvent`), Tarjan SCC cycle detection (`detect_cycles`, `would_create_cycle`), blast-radius traversal, and architectural health scoring.
-- **`ultron-parser`**: Multi-language Tree-sitter AST extractor (Rust, Python, TypeScript/JavaScript, Go, Java, C, C++, SQL) with structured parameter/return signatures, cyclomatic complexity, and cross-file import resolution.
-- **`ultron-store`**: SQLite WAL persistence (`.ultron/harness.db`) for graph snapshots, fail-closed SHA-256 vision locking, single-active-step enforcement, crash recovery (`abort_active_step`), and token-compression telemetry.
-- **`ultron-harness`**: Unified diff parser and in-memory patch applier, Auto Smart Scoping context compiler, plain-English codebase overview / AST change summary / offline plan proposer (`human`), deterministic diff/rule evaluation (`evaluate_diff_gate`), Git worktree lifecycle (`WorktreeManager`), pre-commit hook management, and gated API/CLI runners.
-- **`ultron-mcp`**: Multi-repo stdio JSON-RPC 2.0 MCP server (`McpServerState`) with incremental mtime/SHA-256 graph refresh and safe client config merging (`McpInstaller`).
-- **`ultron-web`**: Thin Axum server (`ultron` / `ultron ui`) serving an embedded `< 1,200` LOC zero-jargon 4-tab SPA (`Understand`, `Plan`, `Review`, `Rules & AI Tools`) over real SQLite and Git state.
+- **`ultron-core`**: Pure domain models (`SystemGraph`, `PosixPath`, `VisionDoc`, `PlanStep`, `GateVerdict`, `TelemetryEvent`, canonical `repo_id_for_root`), Tarjan SCC cycle detection (`detect_cycles`, `would_create_cycle`), blast-radius traversal, and architectural health scoring.
+- **`ultron-parser`**: Modular multi-language Tree-sitter AST engine (`extractors/{rust,python,ts_js,c_like}`) with structured signatures, cyclomatic complexity, cross-file import resolution, and shared incremental mtime/SHA-256 `GraphCache`.
+- **`ultron-store`**: SQLite WAL persistence (`.ultron/harness.db`, v1–v5 idempotent migrations) for graph snapshots, fail-closed SHA-256 vision locking, single-active-step enforcement, persisted `agent_summary` / `human_feedback`, revision fingerprints, crash recovery (`abort_active_step`), and token-compression telemetry.
+- **`ultron-harness`**: Canonical `HarnessWorkspace` step lifecycle service, unified diff parser and in-memory patch applier, Auto Smart Scoping context compiler (including step goal & human feedback), plain-English codebase overview / AST change summary / offline plan proposer (`human`), deadlock-free deterministic guardrail gate (`evaluate_diff_gate`), Git worktree & honest Direct-mode commit/revert (`WorktreeManager`), pre-commit hook management, and gated API/CLI runners.
+- **`ultron-mcp`**: Multi-repo stdio JSON-RPC 2.0 MCP server (`McpServerState`) with `initialize` instructions, 10 tools, 4 resources, 3 prompts, shared `GraphCache`, and safe client config + auto-loaded rule syncing (`McpInstaller`).
+- **`ultron-web`**: Thin Axum server (`ultron` / `ultron ui`) serving an embedded `< 1,200` LOC zero-jargon 4-tab SPA (`Understand`, `Plan`, `Review`, `Rules & AI Tools`) with live MCP revision auto-sync and inline human-to-agent feedback.
 - **`ultron-cli`**: Single `ultron` binary launching the human workspace by default and exposing every CLI subcommand (`init`, `vision`, `plan`, `context`, `run`, `gate`, `approve`, `rollback`, `abort`, `hook`, `connect`, `mcp`, `ui`, `status`, `scan`, `blast-radius`).
 
 ---

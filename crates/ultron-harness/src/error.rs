@@ -42,6 +42,9 @@ pub enum HarnessError {
     #[error("TOML configuration error: {0}")]
     Toml(#[from] toml::de::Error),
 
+    #[error("Store error: {0}")]
+    Store(#[from] ultron_store::StoreError),
+
     #[error("Parser error: {0}")]
     Parser(#[from] ultron_parser::ParserError),
 

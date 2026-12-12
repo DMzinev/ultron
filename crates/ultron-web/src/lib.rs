@@ -14,10 +14,10 @@ use axum::{Json, Router};
 use serde_json::json;
 use thiserror::Error;
 use tokio::sync::{Mutex, RwLock};
-use ultron_core::{normalize_repo_root, SystemGraph};
+use ultron_core::{normalize_repo_root, repo_id_for_root, SystemGraph};
 use ultron_harness::HarnessError;
-use ultron_mcp::{repo_id_for_root, McpError};
-use ultron_parser::build_repo_graph;
+use ultron_mcp::McpError;
+use ultron_parser::GraphCache;
 use ultron_store::{SqliteStore, StoreError};
 
 #[derive(Debug, Error)]
@@ -57,6 +57,7 @@ impl From<StoreError> for WebError {
 impl From<HarnessError> for WebError {
     fn from(err: HarnessError) -> Self {
         match err {
+            HarnessError::Store(store_err) => store_err.into(),
             HarnessError::AutoEditOptInRequired(_)
             | HarnessError::InvalidGlob { .. }
             | HarnessError::MalformedDiff(_)
@@ -100,6 +101,7 @@ pub struct WebAppState {
     pub repo_id: String,
     pub store: Arc<SqliteStore>,
     pub graph: Arc<RwLock<SystemGraph>>,
+    graph_cache: Arc<std::sync::Mutex<Option<GraphCache>>>,
     pub worktree_lock: Arc<Mutex<()>>,
 }
 
@@ -116,14 +118,18 @@ impl WebAppState {
         let _ = ultron_harness::ensure_ultron_git_exclude(&repo_root);
         let _ = store.ensure_starter_vision(&repo_id, &repo_root)?;
 
-        let graph = Arc::new(RwLock::new(
-            build_repo_graph(&repo_root).unwrap_or_default(),
-        ));
+        let cache = GraphCache::load(repo_root.clone()).ok();
+        let initial_graph = cache
+            .as_ref()
+            .map(|c| c.graph().clone())
+            .unwrap_or_default();
+
         Ok(Self {
             repo_root,
             repo_id,
             store,
-            graph,
+            graph: Arc::new(RwLock::new(initial_graph)),
+            graph_cache: Arc::new(std::sync::Mutex::new(cache)),
             worktree_lock: Arc::new(Mutex::new(())),
         })
     }
@@ -132,9 +138,32 @@ impl WebAppState {
         self.repo_root.join(".ultron").join("vision.md")
     }
 
+    /// Incrementally refresh only files changed since the previous scan via `GraphCache`.
     pub(crate) async fn refresh_graph(&self) {
         let root = self.repo_root.clone();
-        if let Ok(Ok(fresh)) = tokio::task::spawn_blocking(move || build_repo_graph(&root)).await {
+        let cache_arc = Arc::clone(&self.graph_cache);
+        let updated = tokio::task::spawn_blocking(move || {
+            let mut guard = cache_arc
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if let Some(cache) = guard.as_mut() {
+                if cache.refresh_if_needed().unwrap_or(0) > 0 {
+                    return Some(cache.graph().clone());
+                }
+                return None;
+            }
+            if let Ok(fresh_cache) = GraphCache::load(root) {
+                let cloned = fresh_cache.graph().clone();
+                *guard = Some(fresh_cache);
+                return Some(cloned);
+            }
+            None
+        })
+        .await
+        .ok()
+        .flatten();
+
+        if let Some(fresh) = updated {
             let mut guard = self.graph.write().await;
             *guard = fresh;
         }
@@ -145,6 +174,7 @@ impl WebAppState {
 pub fn create_router(state: Arc<WebAppState>) -> Router {
     Router::new()
         .route("/api/v1/status", get(routes::get_status))
+        .route("/api/v1/revision", get(routes::get_revision))
         .route("/api/v1/codebase", get(routes::get_codebase))
         .route("/api/v1/telemetry", get(routes::get_telemetry))
         .route(
@@ -170,6 +200,10 @@ pub fn create_router(state: Arc<WebAppState>) -> Router {
         .route("/api/v1/steps/:id/run", post(routes::run_step))
         .route("/api/v1/steps/:id/diff", get(routes::get_step_diff))
         .route("/api/v1/steps/:id/gate", post(routes::gate_step))
+        .route(
+            "/api/v1/steps/:id/feedback",
+            post(routes::post_step_feedback),
+        )
         .route("/api/v1/steps/:id/merge", post(routes::merge_step))
         .route("/api/v1/steps/:id/rollback", post(routes::rollback_step))
         .route("/api/v1/steps/:id/abort", post(routes::abort_step))

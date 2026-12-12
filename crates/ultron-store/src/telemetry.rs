@@ -22,7 +22,7 @@ pub struct TelemetrySummary {
 impl SqliteStore {
     /// Persist a `TelemetryEvent` for `repo_id`.
     pub fn record_telemetry(&self, repo_id: &str, event: &TelemetryEvent) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let created_at = if event.created_at.trim().is_empty() {
             chrono::Utc::now().to_rfc3339()
         } else {
@@ -50,7 +50,7 @@ impl SqliteStore {
 
     /// Compute aggregated telemetry metrics for `repo_id`.
     pub fn telemetry_summary(&self, repo_id: &str) -> Result<TelemetrySummary> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let row = conn.query_row(
             r#"SELECT
                 COUNT(*),

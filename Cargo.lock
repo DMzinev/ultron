@@ -2002,13 +2002,11 @@ name = "ultron-core"
 version = "2.1.0"
 dependencies = [
  "anyhow",
- "chrono",
  "petgraph",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "thiserror 1.0.69",
- "tracing",
  "uuid",
 ]
 
@@ -2016,6 +2014,7 @@ dependencies = [
 name = "ultron-harness"
 version = "2.1.0"
 dependencies = [
+ "chrono",
  "globset",
  "petgraph",
  "reqwest",

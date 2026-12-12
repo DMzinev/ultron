@@ -208,7 +208,7 @@ pub fn render_vision_markdown(doc: &VisionDoc) -> String {
 impl SqliteStore {
     /// Ensure a repository record exists in SQLite.
     pub fn ensure_repository(&self, repo_id: &str, root_path: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let now = chrono::Utc::now().to_rfc3339();
         conn.execute(
             "INSERT INTO repositories (id, root_path, created_at) VALUES (?1, ?2, ?3)
@@ -258,7 +258,7 @@ impl SqliteStore {
             }
         };
 
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let stored: Option<(i64, String)> = conn
             .query_row(
                 "SELECT locked, content_hash FROM visions WHERE repo_id = ?1",
@@ -306,7 +306,7 @@ impl SqliteStore {
 
     /// Unlock the vision for `repo_id`.
     pub fn unlock_vision(&self, repo_id: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let now = chrono::Utc::now().to_rfc3339();
         conn.execute(
             "UPDATE visions SET locked = 0, updated_at = ?2 WHERE repo_id = ?1",
@@ -327,7 +327,7 @@ impl SqliteStore {
             let current_hash = if vision_path.exists() {
                 hash_vision_markdown(&fs::read_to_string(vision_path)?)
             } else {
-                let conn = self.conn.lock().unwrap();
+                let conn = self.lock_conn();
                 conn.query_row(
                     "SELECT content_hash FROM visions WHERE repo_id = ?1",
                     [repo_id],
@@ -373,7 +373,7 @@ impl SqliteStore {
     }
 
     fn force_unlock_if_locked(&self, repo_id: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let now = chrono::Utc::now().to_rfc3339();
         conn.execute(
             "UPDATE visions SET locked = 0, updated_at = ?2 WHERE repo_id = ?1 AND locked != 0",
@@ -383,7 +383,7 @@ impl SqliteStore {
     }
 
     fn upsert_vision_row(&self, repo_id: &str, doc: &VisionDoc) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let now = chrono::Utc::now().to_rfc3339();
         conn.execute(
             r#"INSERT INTO visions (

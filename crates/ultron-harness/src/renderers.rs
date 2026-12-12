@@ -1,10 +1,12 @@
 //! Prompt packet renderers across Markdown, Claude XML, Cursor, and JSON formats.
 
 use std::fmt::Write as _;
+use std::str::FromStr;
 
 use ultron_core::StructuralRule;
 
 use crate::context::SurgicalPacket;
+use crate::error::HarnessError;
 
 /// Output format for rendered surgical context packets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -13,6 +15,22 @@ pub enum PacketFormat {
     ClaudeXml,
     Cursor,
     Json,
+}
+
+impl FromStr for PacketFormat {
+    type Err = HarnessError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "markdown" | "md" => Ok(Self::Markdown),
+            "claude" | "claude_xml" | "xml" => Ok(Self::ClaudeXml),
+            "cursor" => Ok(Self::Cursor),
+            "json" => Ok(Self::Json),
+            other => Err(HarnessError::RunnerFailed(format!(
+                "Unsupported packet format '{other}'. Expected markdown, claude_xml, cursor, or json."
+            ))),
+        }
+    }
 }
 
 /// Format a `StructuralRule` into its canonical single-line human-readable representation.
@@ -65,7 +83,28 @@ pub fn render_packet(packet: &SurgicalPacket, format: PacketFormat) -> String {
 
 fn render_markdown(packet: &SurgicalPacket) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "# Step {}", packet.step_id);
+    if packet.step_title.trim().is_empty() {
+        let _ = writeln!(out, "# Step {}", packet.step_id);
+    } else {
+        let _ = writeln!(
+            out,
+            "# Step {}: {}",
+            packet.step_id,
+            packet.step_title.trim()
+        );
+    }
+
+    if !packet.step_intent.trim().is_empty()
+        && packet.step_intent.trim() != packet.step_title.trim()
+    {
+        let _ = writeln!(out, "\n## Task\n{}", packet.step_intent.trim());
+    }
+
+    if let Some(ref fb) = packet.human_feedback {
+        if !fb.trim().is_empty() {
+            let _ = writeln!(out, "\n## Human Review Feedback\n{}", fb.trim());
+        }
+    }
 
     if !packet.vision_summary.is_empty() {
         let _ = writeln!(out, "\n## Vision\n{}", packet.vision_summary);
@@ -123,6 +162,29 @@ fn render_claude_xml(packet: &SurgicalPacket) -> String {
         "<surgical_context step_id=\"{}\">",
         xml_escape(&packet.step_id)
     );
+    if !packet.step_title.trim().is_empty() {
+        let _ = writeln!(
+            out,
+            "  <title>{}</title>",
+            xml_escape(packet.step_title.trim())
+        );
+    }
+    if !packet.step_intent.trim().is_empty() {
+        let _ = writeln!(
+            out,
+            "  <intent>{}</intent>",
+            xml_escape(packet.step_intent.trim())
+        );
+    }
+    if let Some(ref fb) = packet.human_feedback {
+        if !fb.trim().is_empty() {
+            let _ = writeln!(
+                out,
+                "  <human_feedback>{}</human_feedback>",
+                xml_escape(fb.trim())
+            );
+        }
+    }
     if !packet.vision_summary.is_empty() {
         let _ = writeln!(
             out,

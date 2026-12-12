@@ -10,7 +10,7 @@ use crate::context::SurgicalPacket;
 use crate::error::{HarnessError, Result};
 use crate::renderers::{render_packet, PacketFormat};
 
-const BUILTIN_CLI_RUNNERS: &[&str] = &["claude", "codex", "aider", "gemini"];
+pub const BUILTIN_CLI_RUNNERS: &[&str] = &["claude", "codex", "aider", "gemini"];
 
 /// Request to execute a harness step via packet rendering or an external CLI runner.
 #[derive(Debug, Clone)]
@@ -32,6 +32,15 @@ pub struct RunnerOutcome {
     pub pid: Option<u32>,
 }
 
+/// Result of running a subprocess with concurrent stdout/stderr draining and timeout enforcement.
+pub(crate) struct ProcessOutput {
+    pub stdout: String,
+    pub stderr: String,
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub pid: u32,
+}
+
 pub(crate) fn tail_output(text: &str) -> String {
     let lines: Vec<&str> = text.lines().collect();
     let tail_start = lines.len().saturating_sub(40);
@@ -48,12 +57,88 @@ pub(crate) fn tail_output(text: &str) -> String {
     tail
 }
 
+/// Spawn `command` while concurrently draining stdout/stderr on background threads so large output
+/// (>64KB) never deadlocks the OS pipe buffer before `try_wait()` completes.
+pub(crate) fn run_process_with_timeout<F>(
+    mut command: Command,
+    stdin_payload: Option<&[u8]>,
+    timeout_secs: u64,
+    on_spawn: F,
+) -> std::io::Result<ProcessOutput>
+where
+    F: FnOnce(u32),
+{
+    let mut child = command
+        .stdin(if stdin_payload.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let pid = child.id();
+    on_spawn(pid);
+
+    let stdout_handle = child.stdout.take().map(|mut out| {
+        std::thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = out.read_to_string(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut err| {
+        std::thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = err.read_to_string(&mut buf);
+            buf
+        })
+    });
+
+    if let Some(mut stdin) = child.stdin.take() {
+        if let Some(bytes) = stdin_payload {
+            let _ = stdin.write_all(bytes);
+        }
+        drop(stdin);
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
+    let mut timed_out = false;
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break Some(st);
+        }
+        if Instant::now() >= deadline {
+            timed_out = true;
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    Ok(ProcessOutput {
+        stdout,
+        stderr,
+        exit_code: status.and_then(|s| s.code()),
+        timed_out,
+        pid,
+    })
+}
+
 fn resolve_command(
     runner: &str,
     cfg: &HarnessConfig,
     packet_file: &Path,
     worktree_path: &Path,
-    rendered_packet: &str,
 ) -> Result<(String, Vec<String>, bool)> {
     let packet_str = packet_file.to_string_lossy().to_string();
     let worktree_str = worktree_path.to_string_lossy().to_string();
@@ -102,15 +187,8 @@ fn resolve_command(
             ],
             false,
         )),
-        "gemini" => Ok((
-            "gemini".to_string(),
-            vec![
-                "--yolo".to_string(),
-                "-p".to_string(),
-                rendered_packet.to_string(),
-            ],
-            false,
-        )),
+        // Pipe the packet via stdin rather than `-p <rendered>` to avoid OS ARG_MAX limits.
+        "gemini" => Ok(("gemini".to_string(), vec!["--yolo".to_string()], true)),
         other => Err(HarnessError::RunnerFailed(format!(
             "Unknown runner '{other}'"
         ))),
@@ -119,6 +197,19 @@ fn resolve_command(
 
 /// Execute either the offline `packet` renderer or an opted-in external CLI runner inside `req.worktree_path`.
 pub fn execute_runner(req: &RunnerRequest, cfg: &HarnessConfig) -> Result<RunnerOutcome> {
+    execute_runner_with_pid_hook(req, cfg, |_| {})
+}
+
+/// Same as `execute_runner`, invoking `on_spawn(pid)` immediately after spawning an external CLI child
+/// so callers can persist the live PID for crash/dead-PID recovery.
+pub fn execute_runner_with_pid_hook<F>(
+    req: &RunnerRequest,
+    cfg: &HarnessConfig,
+    on_spawn: F,
+) -> Result<RunnerOutcome>
+where
+    F: FnOnce(u32),
+{
     if req.runner == "packet" {
         let rendered = render_packet(&req.packet, PacketFormat::Markdown);
         return Ok(RunnerOutcome {
@@ -162,96 +253,45 @@ pub fn execute_runner(req: &RunnerRequest, cfg: &HarnessConfig) -> Result<Runner
     let packet_file = ultron_dir.join(".active_packet.md");
     std::fs::write(&packet_file, &rendered)?;
 
-    let (program, args, pass_stdin) = resolve_command(
-        &req.runner,
-        cfg,
-        &packet_file,
-        &req.worktree_path,
-        &rendered,
-    )?;
+    let (program, args, pass_stdin) =
+        resolve_command(&req.runner, cfg, &packet_file, &req.worktree_path)?;
 
-    let mut child = Command::new(&program)
-        .current_dir(&req.worktree_path)
-        .args(&args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| {
-            HarnessError::RunnerFailed(format!("Failed to spawn runner '{program}': {e}"))
-        })?;
-
-    let pid = Some(child.id());
-
-    let stdout_handle = child.stdout.take().map(|mut out| {
-        std::thread::spawn(move || {
-            let mut buf = String::new();
-            let _ = out.read_to_string(&mut buf);
-            buf
-        })
-    });
-    let stderr_handle = child.stderr.take().map(|mut err| {
-        std::thread::spawn(move || {
-            let mut buf = String::new();
-            let _ = err.read_to_string(&mut buf);
-            buf
-        })
-    });
-
-    if let Some(mut stdin) = child.stdin.take() {
-        if pass_stdin {
-            let _ = stdin.write_all(rendered.as_bytes());
-        }
-        drop(stdin);
-    }
+    let mut command = Command::new(&program);
+    command.current_dir(&req.worktree_path).args(&args);
 
     let timeout_secs = if req.timeout_secs > 0 {
         req.timeout_secs
     } else {
         cfg.timeout_secs.max(1)
     };
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
 
-    let status = loop {
-        if let Some(st) = child.try_wait()? {
-            break Some(st);
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            break None;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    };
+    let proc_out = run_process_with_timeout(
+        command,
+        pass_stdin.then_some(rendered.as_bytes()),
+        timeout_secs,
+        on_spawn,
+    )
+    .map_err(|e| HarnessError::RunnerFailed(format!("Failed to spawn runner '{program}': {e}")))?;
 
-    let stdout_raw = stdout_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let stderr_raw = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
+    let stdout_tail = tail_output(&proc_out.stdout);
+    let stderr_tail = tail_output(&proc_out.stderr);
 
-    let stdout_tail = tail_output(&stdout_raw);
-    let stderr_tail = tail_output(&stderr_raw);
-
-    let Some(exit_status) = status else {
+    if proc_out.timed_out {
         return Err(HarnessError::Timeout(timeout_secs));
-    };
+    }
 
-    if !exit_status.success() {
+    if proc_out.exit_code != Some(0) {
         return Err(HarnessError::RunnerFailed(format!(
             "Runner '{}' exited with {:?}: {}",
-            req.runner,
-            exit_status.code(),
-            stderr_tail
+            req.runner, proc_out.exit_code, stderr_tail
         )));
     }
 
     Ok(RunnerOutcome {
         stdout_tail,
         stderr_tail,
-        exit_code: exit_status.code(),
+        exit_code: proc_out.exit_code,
         packet_only_output: None,
-        pid,
+        pid: Some(proc_out.pid),
     })
 }

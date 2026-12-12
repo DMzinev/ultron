@@ -14,6 +14,10 @@ use crate::renderers::{render_packet, PacketFormat};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SurgicalPacket {
     pub step_id: String,
+    #[serde(default)]
+    pub step_title: String,
+    #[serde(default)]
+    pub step_intent: String,
     pub vision_summary: String,
     pub non_goals: Vec<String>,
     pub structural_rules: Vec<StructuralRule>,
@@ -22,6 +26,8 @@ pub struct SurgicalPacket {
     pub acceptance_criteria: Vec<String>,
     pub verify_cmd: Option<String>,
     pub prior_remediation: Option<String>,
+    #[serde(default)]
+    pub human_feedback: Option<String>,
     pub target_signatures: Vec<String>,
     pub caller_signatures: Vec<String>,
     pub dependency_signatures: Vec<String>,
@@ -192,7 +198,14 @@ fn trim_to_budget(packet: &mut SurgicalPacket, budget: usize) {
         if packet.prior_remediation.take().is_some() {
             continue;
         }
+        if packet.human_feedback.take().is_some() {
+            continue;
+        }
         if packet.allowed_files.pop().is_some() {
+            continue;
+        }
+        if !packet.step_intent.is_empty() {
+            packet.step_intent.clear();
             continue;
         }
         if !packet.vision_summary.is_empty() {
@@ -296,6 +309,8 @@ pub fn compile_surgical_context(
 
     let mut packet = SurgicalPacket {
         step_id: step.id.clone(),
+        step_title: step.title.clone(),
+        step_intent: step.intent.clone(),
         vision_summary: vision.summary.clone(),
         non_goals: vision.non_goals.clone(),
         structural_rules: vision.rules.clone(),
@@ -304,6 +319,7 @@ pub fn compile_surgical_context(
         acceptance_criteria: step.acceptance_criteria.clone(),
         verify_cmd,
         prior_remediation,
+        human_feedback: step.human_feedback.clone(),
         target_signatures: collect_signatures(graph, &target_list, true),
         caller_signatures: collect_signatures(graph, &caller_list, false),
         dependency_signatures: collect_signatures(graph, &dep_list, false),

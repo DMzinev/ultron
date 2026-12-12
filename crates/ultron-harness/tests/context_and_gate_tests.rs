@@ -76,6 +76,8 @@ fn make_step(
         runner_pid: None,
         started_at: None,
         last_gate: None,
+        agent_summary: None,
+        human_feedback: None,
         created_at: "2026-12-08T00:00:00Z".into(),
         updated_at: "2026-12-08T00:00:00Z".into(),
     }
@@ -715,4 +717,58 @@ fn test_auto_smart_scoping_keeps_all_target_and_caller_signatures() {
         "explicit budget cap violated: {}",
         capped_packet.packet_tokens
     );
+}
+
+#[test]
+fn test_gate_verify_cmd_large_output_does_not_deadlock() {
+    let dir = TempDir::new("gate_large_verify_output");
+    let root = dir.path();
+
+    let graph = index_files(
+        root,
+        &[("src/app.py", Language::Python, "def ok():\n    return 1\n")],
+    );
+    let vision = locked_vision(vec![]);
+    let mut step = make_step(vec!["src/app.py"], vec![], 1500);
+
+    // Emit >128KB across stdout and stderr (> OS 64KB pipe buffer) to verify
+    // concurrent pipe draining prevents timeout/deadlock.
+    #[cfg(windows)]
+    {
+        step.verify_cmd = Some(
+            "powershell -NoProfile -Command \"1..3000 | ForEach-Object { Write-Output ('O' * 60); [Console]::Error.WriteLine('E' * 60) }\""
+                .into(),
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        step.verify_cmd = Some(
+            "sh -c 'i=0; while [ $i -lt 2500 ]; do printf \"%064d\\n\" $i; printf \"%064d\\n\" $i >&2; i=$((i+1)); done'"
+                .into(),
+        );
+    }
+
+    let diff = "--- a/src/app.py\n+++ b/src/app.py\n@@ -1,2 +1,2 @@\n def ok():\n-    return 1\n+    return 2\n";
+    let verdict = evaluate_diff_gate(
+        root,
+        &graph,
+        &vision,
+        &step,
+        diff,
+        &GateOptions {
+            strict_heuristics: false,
+            run_verify_cmd: true,
+            verify_timeout_secs: 15,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    assert!(
+        verdict.passed,
+        "large verify_cmd output should not deadlock or fail: {:?}",
+        verdict.blocking_reasons
+    );
+    assert_eq!(verdict.verify_exit_code, Some(0));
+    assert!(!verdict.verify_output_tail.is_empty());
 }
