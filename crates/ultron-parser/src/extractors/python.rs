@@ -151,6 +151,155 @@ fn unwrap_python_decorated(node: Node<'_>) -> Node<'_> {
     }
 }
 
+fn extract_python_imported_names(
+    node: Node<'_>,
+    module_node: Option<Node<'_>>,
+    source: &[u8],
+) -> Vec<String> {
+    let mod_id = module_node.map(|m| m.id());
+    let mut names = Vec::new();
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        if Some(child.id()) == mod_id {
+            continue;
+        }
+        match child.kind() {
+            "dotted_name" => {
+                if let Some(txt) = node_text(child, source) {
+                    let clean = txt.trim().replace('.', "/");
+                    if !clean.is_empty() {
+                        names.push(clean);
+                    }
+                }
+            }
+            "aliased_import" => {
+                if let Some(name) = field_text(child, "name", source) {
+                    let clean = name.replace('.', "/");
+                    if !clean.is_empty() {
+                        names.push(clean);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    names
+}
+
+fn push_python_import_edges(
+    path: &PosixPath,
+    node: Node<'_>,
+    source: &[u8],
+    edges: &mut Vec<DependencyEdge>,
+) {
+    if node.kind() == "import_statement" {
+        for mod_path in extract_python_imported_names(node, None, source) {
+            edges.push(DependencyEdge::new(
+                path.clone(),
+                PosixPath::new(mod_path),
+                EdgeKind::Imports,
+            ));
+        }
+        return;
+    }
+
+    let Some(module_node) = node.child_by_field_name("module_name") else {
+        return;
+    };
+    let imported = extract_python_imported_names(node, Some(module_node), source);
+
+    if module_node.kind() == "relative_import" {
+        let mut dots = 0usize;
+        let mut sub_mod: Option<String> = None;
+        let mut rcursor = module_node.walk();
+        for child in module_node.named_children(&mut rcursor) {
+            match child.kind() {
+                "import_prefix" => {
+                    dots = node_text(child, source)
+                        .map(|t| t.chars().filter(|&c| c == '.').count())
+                        .unwrap_or(1);
+                }
+                "dotted_name" => {
+                    if let Some(txt) = node_text(child, source) {
+                        let clean = txt.trim().replace('.', "/");
+                        if !clean.is_empty() {
+                            sub_mod = Some(clean);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut base_parts: Vec<String> = path
+            .parent()
+            .map(|p| {
+                p.as_str()
+                    .split('/')
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for _ in 0..dots.saturating_sub(1) {
+            base_parts.pop();
+        }
+        let base_prefix = base_parts.join("/");
+
+        if let Some(ref sub) = sub_mod {
+            let joined = if base_prefix.is_empty() {
+                sub.clone()
+            } else {
+                format!("{base_prefix}/{sub}")
+            };
+            edges.push(DependencyEdge::new(
+                path.clone(),
+                PosixPath::new(format!("@rel:{joined}")),
+                EdgeKind::Imports,
+            ));
+            for ident in imported {
+                edges.push(DependencyEdge::new(
+                    path.clone(),
+                    PosixPath::new(format!("@rel:{joined}/{ident}")),
+                    EdgeKind::Imports,
+                ));
+            }
+        } else {
+            for ident in imported {
+                let joined = if base_prefix.is_empty() {
+                    ident
+                } else {
+                    format!("{base_prefix}/{ident}")
+                };
+                edges.push(DependencyEdge::new(
+                    path.clone(),
+                    PosixPath::new(format!("@rel:{joined}")),
+                    EdgeKind::Imports,
+                ));
+            }
+        }
+        return;
+    }
+
+    if let Some(mod_text) = node_text(module_node, source) {
+        let base = mod_text.trim().replace('.', "/");
+        if !base.is_empty() {
+            edges.push(DependencyEdge::new(
+                path.clone(),
+                PosixPath::new(&base),
+                EdgeKind::Imports,
+            ));
+            for ident in imported {
+                edges.push(DependencyEdge::new(
+                    path.clone(),
+                    PosixPath::new(format!("{base}/{ident}")),
+                    EdgeKind::Imports,
+                ));
+            }
+        }
+    }
+}
+
 pub(crate) fn extract_python_node(
     path: &PosixPath,
     raw_node: Node<'_>,
@@ -199,21 +348,7 @@ pub(crate) fn extract_python_node(
             }
         }
         "import_statement" | "import_from_statement" => {
-            if let Some(text) = node_text(node, source) {
-                let target_hint = text
-                    .replace("from ", "")
-                    .replace("import ", "")
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("")
-                    .replace('.', "/")
-                    + ".py";
-                edges.push(DependencyEdge::new(
-                    path.clone(),
-                    PosixPath::new(target_hint),
-                    EdgeKind::Imports,
-                ));
-            }
+            push_python_import_edges(path, node, source, edges);
         }
         _ => {}
     }

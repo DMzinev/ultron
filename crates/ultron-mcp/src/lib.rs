@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 use serde_json::{json, Value};
 use ultron_core::{normalize_repo_root, SystemGraph};
-use ultron_harness::{summarize_codebase, HarnessWorkspace};
+use ultron_harness::{read_docs_index, summarize_codebase, sync_inbox_docs, HarnessWorkspace};
 use ultron_parser::GraphCache;
 
 pub use error::{McpError, Result};
@@ -163,6 +163,14 @@ fn list_resources() -> Vec<ResourceDefinition> {
                     .to_string(),
             mime_type: "application/json".to_string(),
         },
+        ResourceDefinition {
+            uri: "ultron://docs".to_string(),
+            name: "Embedded Workspace Docs Index".to_string(),
+            description:
+                "Index of strict frontmatter Markdown documents converted from .ultron/inbox/."
+                    .to_string(),
+            mime_type: "text/markdown".to_string(),
+        },
     ]
 }
 
@@ -203,44 +211,65 @@ fn list_prompts() -> Vec<PromptDefinition> {
 fn handle_resource_read(uri: &str, state: &mut McpServerState) -> Result<Value> {
     let repo_root = state.resolve_target_repo(&json!({}))?;
     let ctx = state.repo_context_mut(repo_root)?;
-    let ws = HarnessWorkspace::open(&ctx.root)?;
 
-    let payload = match uri {
-        "ultron://vision" => serde_json::to_value(ws.require_vision()?)?,
-        "ultron://active-step" => {
-            let active = ws.store.get_active_step(&ws.repo_id)?;
-            json!({ "repo_id": ws.repo_id, "active_step": active })
-        }
-        "ultron://status" => {
-            let vision = ws.load_vision_or_empty()?;
-            let steps = ws.store.list_steps(&ws.repo_id)?;
-            let active = ws.store.get_active_step(&ws.repo_id)?;
-            let telemetry = ws.store.telemetry_summary(&ws.repo_id)?;
-            json!({
-                "repo_id": ws.repo_id,
-                "repo_root": ws.repo_root.to_string_lossy(),
-                "vision": vision,
-                "active_step": active,
-                "steps": steps,
-                "telemetry": telemetry,
+    let (mime_type, text) = if uri == "ultron://docs" {
+        let inbox_dir = ctx.root.join(".ultron").join("inbox");
+        let md = if inbox_dir.is_dir() {
+            match sync_inbox_docs(&ctx.root) {
+                Ok(report) => std::fs::read_to_string(&report.index_path).unwrap_or_else(|_| {
+                    "# Ultron Embedded Docs Index\n\n_Docs synced, but INDEX.md could not be read._\n"
+                        .to_string()
+                }),
+                Err(err) => format!(
+                    "# Ultron Embedded Docs Index\n\n> Docs sync warning: {err}\n"
+                ),
+            }
+        } else {
+            read_docs_index(&ctx.root)?.unwrap_or_else(|| {
+                "# Ultron Embedded Docs Index\n\n_No `.ultron/inbox/` folder or embedded `.ultron/docs/INDEX.md` present yet. Drop files into `.ultron/inbox/` and run `ultron docs sync`._\n"
+                    .to_string()
             })
-        }
-        "ultron://codebase" => {
-            let vision = ws.load_vision_or_empty()?;
-            serde_json::to_value(summarize_codebase(ctx.graph(), &vision))?
-        }
-        other => {
-            return Err(McpError::Protocol(format!(
-                "Unknown Ultron resource URI: '{other}'"
-            )));
-        }
+        };
+        ("text/markdown", md)
+    } else {
+        let ws = HarnessWorkspace::open(&ctx.root)?;
+        let payload = match uri {
+            "ultron://vision" => serde_json::to_value(ws.require_vision()?)?,
+            "ultron://active-step" => {
+                let active = ws.store.get_active_step(&ws.repo_id)?;
+                json!({ "repo_id": ws.repo_id, "active_step": active })
+            }
+            "ultron://status" => {
+                let vision = ws.load_vision_or_empty()?;
+                let steps = ws.store.list_steps(&ws.repo_id)?;
+                let active = ws.store.get_active_step(&ws.repo_id)?;
+                let telemetry = ws.store.telemetry_summary(&ws.repo_id)?;
+                json!({
+                    "repo_id": ws.repo_id,
+                    "repo_root": ws.repo_root.to_string_lossy(),
+                    "vision": vision,
+                    "active_step": active,
+                    "steps": steps,
+                    "telemetry": telemetry,
+                })
+            }
+            "ultron://codebase" => {
+                let vision = ws.load_vision_or_empty()?;
+                serde_json::to_value(summarize_codebase(ctx.graph(), &vision))?
+            }
+            other => {
+                return Err(McpError::Protocol(format!(
+                    "Unknown Ultron resource URI: '{other}'"
+                )));
+            }
+        };
+        ("application/json", serde_json::to_string_pretty(&payload)?)
     };
 
-    let text = serde_json::to_string_pretty(&payload)?;
     Ok(json!({
         "contents": [{
             "uri": uri,
-            "mimeType": "application/json",
+            "mimeType": mime_type,
             "text": text
         }]
     }))

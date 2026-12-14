@@ -79,9 +79,13 @@ impl SystemGraph {
         self.symbols.entry(file).or_default().extend(symbols);
     }
 
-    /// Get total node count.
+    /// Get total node count (prefers indexed files when files have been registered).
     pub fn file_count(&self) -> usize {
-        self.node_indices.len()
+        if self.files.is_empty() {
+            self.node_indices.len()
+        } else {
+            self.files.len()
+        }
     }
 
     /// Get total edge count.

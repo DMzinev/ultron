@@ -1,5 +1,6 @@
 //! Modular CLI command handlers backed by `HarnessWorkspace`.
 
+mod docs;
 mod inspect;
 mod lifecycle;
 mod plan;
@@ -17,6 +18,7 @@ use ultron_core::{
 use ultron_harness::{detect_verify_command, ensure_ultron_git_exclude, HarnessWorkspace};
 use ultron_parser::build_repo_graph;
 
+pub use docs::{handle_docs_list, handle_docs_slice, handle_docs_sync};
 pub use inspect::{handle_blast_radius, handle_scan};
 pub use lifecycle::{
     handle_abort, handle_approve, handle_context, handle_gate, handle_rollback, handle_run,

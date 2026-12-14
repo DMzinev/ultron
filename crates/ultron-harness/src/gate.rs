@@ -1,6 +1,6 @@
 //! Deterministic pre-write / pre-merge guardrail gate engine.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::process::Command;
 
@@ -10,7 +10,7 @@ use ultron_core::{
     would_create_cycle, DependencyEdge, EdgeKind, GateVerdict, Language, PlanStep, PosixPath,
     Signature, StructuralRule, SymbolRecord, SystemGraph, VisionDoc,
 };
-use ultron_parser::parse_source;
+use ultron_parser::{parse_source, CrossFileResolver};
 
 use crate::context::{compile_glob_set, detect_verify_command};
 use crate::diff::{
@@ -53,152 +53,6 @@ pub(crate) fn is_supported_ast_language(lang: Language) -> bool {
             | Language::Cpp
             | Language::Sql
     )
-}
-
-fn resolve_relative_posix(base_file: &PosixPath, rel: &str) -> PosixPath {
-    let mut parts: Vec<String> = base_file
-        .parent()
-        .map(|p| {
-            p.as_str()
-                .split('/')
-                .filter(|s| !s.is_empty())
-                .map(String::from)
-                .collect()
-        })
-        .unwrap_or_default();
-
-    for seg in rel.replace('\\', "/").split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            other => parts.push(other.to_string()),
-        }
-    }
-    PosixPath::new(parts.join("/"))
-}
-
-fn strip_extension(path: &str) -> &str {
-    match path.rsplit_once('.') {
-        Some((stem, ext)) if !ext.contains('/') => stem,
-        _ => path,
-    }
-}
-
-fn resolve_import_target(
-    source_file: &PosixPath,
-    raw_target: &PosixPath,
-    graph: &SystemGraph,
-) -> Option<PosixPath> {
-    let raw = raw_target.as_str();
-    if graph.files.contains_key(raw_target) {
-        return Some(raw_target.clone());
-    }
-
-    // Relative import normalization (e.g. `./foo`, `../db/client`, or Python `.foo` -> `/foo.py`).
-    if raw.starts_with("./") || raw.starts_with("../") || raw.starts_with('/') {
-        let rel = raw.strip_prefix('/').unwrap_or(raw);
-        let joined = resolve_relative_posix(source_file, rel);
-        if graph.files.contains_key(&joined) {
-            return Some(joined);
-        }
-        for ext in [
-            "rs", "py", "ts", "tsx", "js", "jsx", "go", "java", "c", "cpp", "h", "hpp",
-        ] {
-            let with_ext = PosixPath::new(format!("{}.{}", joined.as_str(), ext));
-            if graph.files.contains_key(&with_ext) {
-                return Some(with_ext);
-            }
-        }
-        for suffix in ["mod.rs", "__init__.py", "index.ts", "index.js"] {
-            let idx = PosixPath::new(format!("{}/{}", joined.as_str(), suffix));
-            if graph.files.contains_key(&idx) {
-                return Some(idx);
-            }
-        }
-    }
-
-    // Segment-bounded suffix / stem matching across indexed files.
-    let raw_stem = strip_extension(raw);
-    let mut matches: Vec<&PosixPath> = graph
-        .files
-        .keys()
-        .filter(|candidate| {
-            let c = candidate.as_str();
-            let c_stem = strip_extension(c);
-            c == raw
-                || c.ends_with(&format!("/{raw}"))
-                || c_stem == raw_stem
-                || c_stem.ends_with(&format!("/{raw_stem}"))
-        })
-        .collect();
-    matches.sort();
-    if let Some(first) = matches.first() {
-        return Some((*first).clone());
-    }
-
-    // Symbol-level module resolution (e.g. `use crate::module::symbol;` -> `module.rs`).
-    if let Some((parent_mod, sym_name)) = raw_stem.rsplit_once('/') {
-        let mut sym_matches: Vec<&PosixPath> = graph
-            .files
-            .keys()
-            .filter(|candidate| {
-                let c_stem = strip_extension(candidate.as_str());
-                let mod_ok = c_stem == parent_mod || c_stem.ends_with(&format!("/{parent_mod}"));
-                mod_ok
-                    && graph
-                        .symbols
-                        .get(*candidate)
-                        .is_some_and(|syms| syms.iter().any(|s| s.name == sym_name))
-            })
-            .collect();
-        sym_matches.sort();
-        if let Some(first) = sym_matches.first() {
-            return Some((*first).clone());
-        }
-    }
-
-    None
-}
-
-fn is_likely_internal_import(
-    source_file: &PosixPath,
-    raw_target: &PosixPath,
-    graph: &SystemGraph,
-) -> bool {
-    let raw = raw_target.as_str();
-    if raw.starts_with("./") || raw.starts_with("../") || raw.starts_with('/') {
-        return true;
-    }
-
-    let first_seg = strip_extension(raw).split('/').next().unwrap_or("");
-    if first_seg.is_empty() {
-        return false;
-    }
-
-    let internal_roots: BTreeSet<&str> = graph
-        .files
-        .keys()
-        .filter_map(|f| {
-            let s = f.as_str();
-            s.contains('/').then(|| s.split('/').next().unwrap_or(""))
-        })
-        .filter(|s| !s.is_empty())
-        .collect();
-
-    if internal_roots.contains(first_seg) {
-        return true;
-    }
-
-    // Also treat sibling directory imports under the source's root as internal.
-    if let Some(src_root) = source_file.as_str().split('/').next() {
-        if src_root == first_seg && source_file.as_str().contains('/') {
-            return true;
-        }
-    }
-
-    false
 }
 
 fn is_public_symbol(sym: &SymbolRecord) -> bool {
@@ -540,31 +394,42 @@ pub fn evaluate_diff_gate(
         }
 
         for edge in new_edges {
-            let resolved_target = resolve_import_target(file, &edge.target, &working_graph);
+            let resolved_target =
+                CrossFileResolver::resolve_target(file, &edge.target, &working_graph);
             let rule_target = resolved_target.as_ref().unwrap_or(&edge.target);
+            let rule_target_str = rule_target
+                .as_str()
+                .strip_prefix("@rel:")
+                .unwrap_or(rule_target.as_str());
 
             for (rule_label, from_set, to_set) in &forbid_rules {
-                if from_set.is_match(file.as_str()) && to_set.is_match(rule_target.as_str()) {
+                if from_set.is_match(file.as_str()) && to_set.is_match(rule_target_str) {
                     blocking_reasons.push(format!(
                         "Forbidden import rule ({rule_label}) violated: '{}' imports '{}'.",
-                        file, rule_target
+                        file, rule_target_str
                     ));
                 }
             }
 
             if let Some(ref target_file) = resolved_target {
-                if would_create_cycle(&working_graph, file, target_file) {
+                if target_file != file && would_create_cycle(&working_graph, file, target_file) {
                     blocking_reasons.push(format!(
                         "Circular dependency detected: '{}' -> '{}' introduces an import cycle.",
                         file, target_file
                     ));
                 }
-                working_graph.add_edge(DependencyEdge::new(
-                    file.clone(),
-                    target_file.clone(),
-                    EdgeKind::Imports,
-                ));
-            } else if is_likely_internal_import(file, &edge.target, &working_graph) {
+                if target_file != file {
+                    working_graph.add_edge(DependencyEdge::new(
+                        file.clone(),
+                        target_file.clone(),
+                        EdgeKind::Imports,
+                    ));
+                }
+            } else if CrossFileResolver::is_likely_internal_import(
+                file,
+                &edge.target,
+                &working_graph,
+            ) {
                 heuristic_findings.push(format!(
                     "Possible phantom internal import in '{}': '{}' does not resolve to an indexed project file.",
                     file, edge.target

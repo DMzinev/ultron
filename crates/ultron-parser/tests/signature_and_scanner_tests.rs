@@ -2,7 +2,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use ultron_core::{Language, PosixPath, SymbolKind, SystemGraph};
-use ultron_parser::{parse_source, refresh_graph_files, scan_supported_files, CrossFileResolver};
+use ultron_parser::{
+    build_repo_graph, parse_source, refresh_graph_files, scan_supported_files, CrossFileResolver,
+};
 
 static TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -357,4 +359,119 @@ fn test_refresh_graph_files_updates_without_duplicating_symbols() {
     refresh_graph_files(root, &mut graph, std::slice::from_ref(&path_a)).unwrap();
     assert!(!graph.symbols.contains_key(&path_a));
     assert!(!graph.files.contains_key(&path_a));
+}
+
+#[test]
+fn test_rust_grouped_use_barrel_and_inline_test_mod_no_false_cycles() {
+    let dir = TempDir::new("rust_resolver");
+    let root = dir.path();
+    fs::create_dir_all(root.join("src/sub")).unwrap();
+
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub mod alpha;\npub mod beta;\npub mod sub;\npub use alpha::core_fn;\npub use other_crate::ext_fn;\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/alpha.rs"),
+        "use std::collections::{HashMap, HashSet};\npub fn core_fn() -> i32 { 1 }\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn it_works() { assert_eq!(core_fn(), 1); }\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/beta.rs"),
+        "use crate::alpha::{self, core_fn};\nuse crate::sub::nested_fn;\npub fn run() -> i32 { core_fn() + nested_fn() }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/sub/mod.rs"),
+        "pub mod helper;\npub use helper::nested_fn;\nuse super::alpha::core_fn;\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/sub/helper.rs"),
+        "use super::super::alpha::core_fn;\npub fn nested_fn() -> i32 { core_fn() }\n",
+    )
+    .unwrap();
+
+    let graph = build_repo_graph(root).unwrap();
+    let alpha = PosixPath::new("src/alpha.rs");
+    let beta = PosixPath::new("src/beta.rs");
+    let sub_mod = PosixPath::new("src/sub/mod.rs");
+    let sub_helper = PosixPath::new("src/sub/helper.rs");
+
+    assert_eq!(graph.file_count(), 5);
+    assert!(graph.immediate_dependencies(&beta).contains(&alpha));
+    assert!(graph.immediate_dependencies(&beta).contains(&sub_mod));
+    assert!(graph.immediate_dependencies(&sub_mod).contains(&alpha));
+    assert!(graph.immediate_dependencies(&sub_helper).contains(&alpha));
+    assert!(
+        !graph.immediate_callers(&alpha).contains(&alpha),
+        "#[cfg(test)] use super::* must not create self-edge"
+    );
+    assert!(
+        ultron_core::detect_cycles(&graph).is_empty(),
+        "barrel pub use must not fabricate cycles: {:?}",
+        ultron_core::detect_cycles(&graph)
+    );
+}
+
+#[test]
+fn test_ts_js_relative_reexport_require_and_collision_isolation() {
+    let dir = TempDir::new("ts_collision");
+    let root = dir.path();
+    fs::create_dir_all(root.join("src/a")).unwrap();
+    fs::create_dir_all(root.join("src/b")).unwrap();
+
+    fs::write(
+        root.join("src/a/index.ts"),
+        "export const aVal = 1;\nexport function transform() { return 1; }\n",
+    )
+    .unwrap();
+    fs::write(root.join("src/b/index.ts"), "export const bVal = 2;\n").unwrap();
+    fs::write(
+        root.join("src/a/consumer.ts"),
+        "import { transform } from './index';\nexport { aVal } from './index';\nconst helper = require('../b/index');\nconst dynMod = require(someVar);\n",
+    )
+    .unwrap();
+
+    let graph = build_repo_graph(root).unwrap();
+    let a_idx = PosixPath::new("src/a/index.ts");
+    let b_idx = PosixPath::new("src/b/index.ts");
+    let consumer = PosixPath::new("src/a/consumer.ts");
+
+    let deps = graph.immediate_dependencies(&consumer);
+    assert!(deps.contains(&a_idx), "expected src/a/index.ts, got {deps:?}");
+    assert!(deps.contains(&b_idx), "expected src/b/index.ts, got {deps:?}");
+
+    // Unresolved colliding basename must NOT cross-contaminate
+    assert_eq!(
+        CrossFileResolver::resolve_target(
+            &consumer,
+            &PosixPath::new("index"),
+            &graph
+        ),
+        None
+    );
+}
+
+#[test]
+fn test_python_relative_and_multi_imports() {
+    let dir = TempDir::new("py_imports");
+    let root = dir.path();
+    fs::create_dir_all(root.join("pkg/sub")).unwrap();
+
+    fs::write(root.join("pkg/shared.py"), "def helper():\n    return 1\n").unwrap();
+    fs::write(root.join("pkg/sub/sibling.py"), "def ping():\n    return 2\n").unwrap();
+    fs::write(
+        root.join("pkg/sub/main.py"),
+        "import os, sys\nfrom . import sibling\nfrom ..shared import helper\n",
+    )
+    .unwrap();
+
+    let graph = build_repo_graph(root).unwrap();
+    let main_py = PosixPath::new("pkg/sub/main.py");
+    let deps = graph.immediate_dependencies(&main_py);
+    assert!(deps.contains(&PosixPath::new("pkg/sub/sibling.py")));
+    assert!(deps.contains(&PosixPath::new("pkg/shared.py")));
+    assert_eq!(graph.file_count(), 3);
 }

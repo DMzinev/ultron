@@ -118,6 +118,80 @@ fn extract_ts_function(
     build_fn_symbol(path, node, name, kind, qualified_name, sig, source)
 }
 
+fn strip_string_quotes(raw: &str) -> &str {
+    raw.trim()
+        .trim_matches(&['\'', '"', '`'][..])
+}
+
+fn resolve_relative_specifier(source_file: &PosixPath, raw: &str) -> PosixPath {
+    let trimmed = strip_string_quotes(raw);
+    if trimmed.starts_with("./") || trimmed.starts_with("../") || trimmed == "." || trimmed == ".."
+    {
+        let mut parts: Vec<String> = source_file
+            .parent()
+            .map(|p| {
+                p.as_str()
+                    .split('/')
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        for seg in trimmed.replace('\\', "/").split('/') {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                other => parts.push(other.to_string()),
+            }
+        }
+        return PosixPath::new(format!("@rel:{}", parts.join("/")));
+    }
+    PosixPath::new(trimmed)
+}
+
+fn extract_ts_requires(
+    path: &PosixPath,
+    node: Node<'_>,
+    source: &[u8],
+    edges: &mut Vec<DependencyEdge>,
+) {
+    if node.kind() == "call_expression" {
+        if let Some(func) = node.child_by_field_name("function") {
+            if node_text(func, source).is_some_and(|t| t.trim() == "require") {
+                if let Some(args) = node.child_by_field_name("arguments") {
+                    if let Some(first_arg) = args.named_child(0) {
+                        let is_static_string = first_arg.kind() == "string"
+                            || (first_arg.kind() == "template_string"
+                                && !has_child_kind(first_arg, "template_substitution"));
+                        if is_static_string {
+                            if let Some(raw) = node_text(first_arg, source) {
+                                let target = resolve_relative_specifier(path, raw);
+                                if !target.as_str().is_empty() {
+                                    edges.push(DependencyEdge::new(
+                                        path.clone(),
+                                        target,
+                                        EdgeKind::Imports,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if child.is_named() {
+            extract_ts_requires(path, child, source, edges);
+        }
+    }
+}
+
 pub(crate) fn extract_ts_node(
     path: &PosixPath,
     node: Node<'_>,
@@ -126,8 +200,23 @@ pub(crate) fn extract_ts_node(
     symbols: &mut Vec<SymbolRecord>,
     edges: &mut Vec<DependencyEdge>,
 ) {
+    if !exported {
+        extract_ts_requires(path, node, source, edges);
+    }
     match node.kind() {
         "export_statement" => {
+            if let Some(src_node) = node.child_by_field_name("source") {
+                if let Some(raw) = node_text(src_node, source) {
+                    let target = resolve_relative_specifier(path, raw);
+                    if !target.as_str().is_empty() {
+                        edges.push(DependencyEdge::new(
+                            path.clone(),
+                            target,
+                            EdgeKind::Imports,
+                        ));
+                    }
+                }
+            }
             if let Some(decl) = node.child_by_field_name("declaration") {
                 extract_ts_node(path, decl, true, source, symbols, edges);
             } else {
@@ -229,16 +318,16 @@ pub(crate) fn extract_ts_node(
             }
         }
         "import_statement" => {
-            if let Some(text) = node_text(node, source) {
-                if let Some(from_idx) = text.find("from") {
-                    let raw_target = text[from_idx + 4..]
-                        .trim()
-                        .trim_matches(&['\'', '"', ';', ' '][..]);
-                    edges.push(DependencyEdge::new(
-                        path.clone(),
-                        PosixPath::new(raw_target),
-                        EdgeKind::Imports,
-                    ));
+            if let Some(src_node) = node.child_by_field_name("source") {
+                if let Some(raw) = node_text(src_node, source) {
+                    let target = resolve_relative_specifier(path, raw);
+                    if !target.as_str().is_empty() {
+                        edges.push(DependencyEdge::new(
+                            path.clone(),
+                            target,
+                            EdgeKind::Imports,
+                        ));
+                    }
                 }
             }
         }

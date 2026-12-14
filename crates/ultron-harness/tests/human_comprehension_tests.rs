@@ -366,3 +366,57 @@ fn test_humanize_gate_verdict_produces_four_plain_checks() {
             .passed
     );
 }
+
+#[test]
+fn test_dogfood_ultron_live_graph_truth_and_health() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let graph = ultron_parser::build_repo_graph(repo_root).unwrap();
+    let vision = ultron_core::VisionDoc::empty();
+    let overview = summarize_codebase(&graph, &vision);
+
+    let gate_card = overview
+        .files
+        .iter()
+        .find(|f| f.path == "crates/ultron-harness/src/gate.rs")
+        .expect("gate.rs must exist in overview");
+    assert!(
+        gate_card.caller_count > 0,
+        "gate.rs must report real callers, got 0"
+    );
+    assert!(
+        !gate_card.dependencies.is_empty(),
+        "gate.rs must report real internal dependencies, got 0"
+    );
+
+    let cycles = ultron_core::detect_cycles(&graph);
+    let barrel_cycles: Vec<_> = cycles
+        .iter()
+        .filter(|cycle| {
+            cycle.iter().any(|p| {
+                let s = p.as_str();
+                s.ends_with("/lib.rs") || s.ends_with("/mod.rs") || s == "lib.rs" || s == "mod.rs"
+            })
+        })
+        .collect();
+    assert!(
+        barrel_cycles.is_empty(),
+        "dogfooding ultron-live must have zero fabricated barrel cycles, got: {barrel_cycles:?}"
+    );
+
+    assert!(
+        overview
+            .files
+            .windows(2)
+            .all(|w| w[0].path <= w[1].path),
+        "overview.files must be deterministically sorted"
+    );
+    assert!(
+        overview.health_score < 100.0,
+        "health_score should reflect real complexity warnings instead of 100%, got {}",
+        overview.health_score
+    );
+}

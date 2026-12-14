@@ -184,7 +184,7 @@ fn test_mcp_lists_all_seven_harness_tools() {
         &mut state,
         json!({ "jsonrpc": "2.0", "id": 3, "method": "resources/list" }),
     );
-    assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 4);
+    assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 5);
 
     let prompt_list = rpc_call(
         &mut state,
@@ -807,4 +807,91 @@ fn test_zero_copy_paste_mcp_loop_with_feedback_live_validate_and_autoloaded_rule
             .unwrap()
             .contains("alwaysApply: true")
     );
+}
+
+#[test]
+fn test_antigravity_config_target_and_safe_json_merge() {
+    let repo = TempDir::new("antigravity-cfg");
+    let (target_path, is_global) =
+        McpInstaller::client_config_target("antigravity", repo.path()).unwrap();
+    assert!(is_global);
+    let norm = target_path.to_string_lossy().replace('\\', "/");
+    assert!(
+        norm.ends_with(".gemini/config/mcp_config.json"),
+        "expected ~/.gemini/config/mcp_config.json, got: {norm}"
+    );
+
+    let err = McpInstaller::connect_client("antigravity", repo.path(), false, Path::new("ultron"))
+        .expect_err("antigravity without --global must refuse");
+    assert!(err.to_string().contains(".gemini/config/mcp_config.json"));
+
+    let cfg_path = repo.path().join("mcp_config.json");
+    fs::write(
+        &cfg_path,
+        r#"{"mcpServers":{"existing":{"command":"foo","args":["bar"]}}}"#,
+    )
+    .unwrap();
+    McpInstaller::merge_json_mcp_config(&cfg_path, Path::new("ultron"), &["mcp".to_string()])
+        .unwrap();
+    let parsed: Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert_eq!(parsed["mcpServers"]["existing"]["command"], "foo");
+    assert_eq!(parsed["mcpServers"]["ultron"]["command"], "ultron");
+    assert_eq!(parsed["mcpServers"]["ultron"]["args"][0], "mcp");
+
+    let bad_path = repo.path().join("bad_mcp_config.json");
+    fs::write(&bad_path, "{ not valid json").unwrap();
+    assert!(McpInstaller::merge_json_mcp_config(
+        &bad_path,
+        Path::new("ultron"),
+        &["mcp".to_string()]
+    )
+    .is_err());
+}
+
+#[test]
+fn test_mcp_docs_resource_read_clean_and_populated() {
+    // Empty repo: reading ultron://docs must NOT create .ultron/docs/ on disk
+    let empty_repo = TempDir::new("mcp-docs-empty");
+    let mut state = McpServerState::new(empty_repo.path().to_path_buf());
+    let empty_read = rpc_call(
+        &mut state,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "resources/read",
+            "params": { "uri": "ultron://docs" }
+        }),
+    );
+    let empty_content = &empty_read["result"]["contents"][0];
+    assert_eq!(empty_content["mimeType"], "text/markdown");
+    assert!(empty_content["text"]
+        .as_str()
+        .unwrap_or("")
+        .contains("Ultron Embedded Docs Index"));
+    assert!(!empty_repo.path().join(".ultron/docs").exists());
+
+    // Populated inbox: reading ultron://docs syncs inbox and returns INDEX.md as text/markdown
+    let doc_repo = TempDir::new("mcp-docs-full");
+    fs::create_dir_all(doc_repo.path().join(".ultron/inbox")).unwrap();
+    fs::write(
+        doc_repo.path().join(".ultron/inbox/api_spec.md"),
+        "# API Spec\n\n## Endpoints\nPOST /checkout\n",
+    )
+    .unwrap();
+    let mut state2 = McpServerState::new(doc_repo.path().to_path_buf());
+    let full_read = rpc_call(
+        &mut state2,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 22,
+            "method": "resources/read",
+            "params": { "uri": "ultron://docs" }
+        }),
+    );
+    let full_content = &full_read["result"]["contents"][0];
+    assert_eq!(full_content["mimeType"], "text/markdown");
+    assert!(full_content["text"]
+        .as_str()
+        .unwrap_or("")
+        .contains("api-spec.md"));
 }

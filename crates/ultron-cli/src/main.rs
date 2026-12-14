@@ -9,10 +9,11 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 use commands::{
-    handle_abort, handle_approve, handle_blast_radius, handle_connect, handle_context, handle_gate,
-    handle_hook, handle_init, handle_mcp, handle_plan_add, handle_plan_approve,
-    handle_plan_feedback, handle_plan_list, handle_plan_show, handle_rollback, handle_run,
-    handle_scan, handle_status, handle_ui, handle_vision, ExitCodeError,
+    handle_abort, handle_approve, handle_blast_radius, handle_connect, handle_context,
+    handle_docs_list, handle_docs_slice, handle_docs_sync, handle_gate, handle_hook, handle_init,
+    handle_mcp, handle_plan_add, handle_plan_approve, handle_plan_feedback, handle_plan_list,
+    handle_plan_show, handle_rollback, handle_run, handle_scan, handle_status, handle_ui,
+    handle_vision, ExitCodeError,
 };
 use ultron_core::normalize_repo_root;
 
@@ -185,6 +186,34 @@ enum Commands {
     BlastRadius {
         /// Target file path
         target: String,
+    },
+
+    /// Convert .ultron/inbox/ files to strict Markdown and slice sections for zero-compute context
+    Docs {
+        #[command(subcommand)]
+        action: DocsAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum DocsAction {
+    /// Convert new or modified files in .ultron/inbox/ into .ultron/docs/*.md
+    Sync {
+        #[arg(long)]
+        json: bool,
+    },
+    /// List embedded Markdown documents in .ultron/docs/
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Extract highest-relevance Markdown sections matching a query within token budget
+    Slice {
+        query: String,
+        #[arg(short, long, default_value_t = 1200)]
+        budget: usize,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -370,6 +399,15 @@ fn run_cli() -> Result<()> {
                     handle_scan(&scan_root, &format)?;
                 }
                 Commands::BlastRadius { target } => handle_blast_radius(&root, &target)?,
+                Commands::Docs { action } => match action {
+                    DocsAction::Sync { json } => handle_docs_sync(&root, json)?,
+                    DocsAction::List { json } => handle_docs_list(&root, json)?,
+                    DocsAction::Slice {
+                        query,
+                        budget,
+                        json,
+                    } => handle_docs_slice(&root, &query, budget, json)?,
+                },
                 Commands::Ui { port, no_open } => handle_ui(&root, port, no_open)?,
                 Commands::Mcp => unreachable!(),
             }
@@ -428,6 +466,11 @@ mod tests {
         assert!(Cli::try_parse_from(["ultron", "abort"]).is_ok());
         assert!(Cli::try_parse_from(["ultron", "status", "--json"]).is_ok());
         assert!(Cli::try_parse_from(["ultron", "ui", "--port", "8080", "--no-open"]).is_ok());
+        assert!(Cli::try_parse_from(["ultron", "docs", "sync", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["ultron", "docs", "list"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["ultron", "docs", "slice", "pricing", "--budget", "400"]).is_ok()
+        );
         let _ = build_repo_graph;
     }
 

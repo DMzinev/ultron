@@ -48,14 +48,9 @@ impl McpInstaller {
                 .ok()
                 .map(|h| (h.join(".codex").join("config.toml"), true)),
             "claude-desktop" | "claude" => claude_desktop_global_path().ok().map(|p| (p, true)),
-            "antigravity" => resolve_home_dir().ok().map(|h| {
-                (
-                    h.join(".gemini")
-                        .join("antigravity")
-                        .join("mcp_config.json"),
-                    true,
-                )
-            }),
+            "antigravity" => resolve_home_dir()
+                .ok()
+                .map(|h| (h.join(".gemini").join("config").join("mcp_config.json"), true)),
             _ => None,
         }
     }
@@ -122,7 +117,7 @@ impl McpInstaller {
             "claude-code" | "cursor" | "windsurf" | "vscode" => {
                 let (path, _) = Self::client_config_target(&normalized, repo_root)
                     .expect("known repo-local client");
-                merge_json_mcp_config(&path, binary_path, &local_args)?;
+                Self::merge_json_mcp_config(&path, binary_path, &local_args)?;
                 Ok(ConnectOutcome {
                     client: normalized,
                     path: Some(path),
@@ -138,7 +133,8 @@ impl McpInstaller {
                             .to_string(),
                     ));
                 }
-                let path = resolve_home_dir()?.join(".codex").join("config.toml");
+                let (path, _) = Self::client_config_target("codex", repo_root)
+                    .ok_or_else(|| McpError::Protocol("Could not resolve Codex config path".into()))?;
                 Self::merge_toml_mcp_config(&path, binary_path)?;
                 let toml_snippet = format!(
                     "[mcp_servers.ultron]\ncommand = {}\nargs = [\"mcp\"]\n",
@@ -160,7 +156,7 @@ impl McpInstaller {
                     ));
                 }
                 let path = claude_desktop_global_path()?;
-                merge_json_mcp_config(&path, binary_path, &global_args)?;
+                Self::merge_json_mcp_config(&path, binary_path, &global_args)?;
                 Ok(ConnectOutcome {
                     client: "claude-desktop".to_string(),
                     path: Some(path),
@@ -172,15 +168,14 @@ impl McpInstaller {
             "antigravity" => {
                 if !global {
                     return Err(McpError::Protocol(
-                        "Client 'antigravity' writes to user-global ~/.gemini/antigravity/mcp_config.json; pass --global to update it."
+                        "Client 'antigravity' writes to user-global ~/.gemini/config/mcp_config.json; pass --global to update it."
                             .to_string(),
                     ));
                 }
-                let path = resolve_home_dir()?
-                    .join(".gemini")
-                    .join("antigravity")
-                    .join("mcp_config.json");
-                merge_json_mcp_config(&path, binary_path, &global_args)?;
+                let (path, _) = Self::client_config_target("antigravity", repo_root).ok_or_else(
+                    || McpError::Protocol("Could not resolve Antigravity config path".into()),
+                )?;
+                Self::merge_json_mcp_config(&path, binary_path, &global_args)?;
                 Ok(ConnectOutcome {
                     client: "antigravity".to_string(),
                     path: Some(path),
@@ -223,6 +218,15 @@ impl McpInstaller {
             )?);
         }
         Ok(outcomes)
+    }
+
+    /// Merge `"ultron"` into a JSON `mcpServers` config file while preserving existing entries.
+    pub fn merge_json_mcp_config(
+        config_path: &Path,
+        binary_path: &Path,
+        args: &[String],
+    ) -> Result<()> {
+        merge_json_mcp_config(config_path, binary_path, args)
     }
 
     /// Merge `[mcp_servers.ultron]` into a TOML config file while preserving existing entries.
@@ -399,15 +403,19 @@ fn current_binary_path() -> PathBuf {
 }
 
 fn resolve_home_dir() -> Result<PathBuf> {
-    std::env::var("HOME")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            std::env::var("USERPROFILE")
+    #[cfg(windows)]
+    let order = ["USERPROFILE", "HOME"];
+    #[cfg(not(windows))]
+    let order = ["HOME", "USERPROFILE"];
+
+    order
+        .iter()
+        .find_map(|var| {
+            std::env::var(var)
                 .ok()
                 .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
         })
-        .map(PathBuf::from)
         .ok_or_else(|| {
             McpError::Protocol("Could not resolve user home directory (HOME/USERPROFILE)".into())
         })

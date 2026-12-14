@@ -4,6 +4,7 @@ pub mod api_runner;
 pub mod config;
 pub mod context;
 pub mod diff;
+pub mod docs;
 pub mod error;
 pub mod gate;
 pub mod hook;
@@ -22,6 +23,10 @@ pub use context::{compile_surgical_context, detect_verify_command, SurgicalPacke
 pub use diff::{
     apply_patch_in_memory, extract_file_patch, is_file_deleted_in_diff, parse_unified_diff,
     DiffHunk, ParsedDiff,
+};
+pub use docs::{
+    list_embedded_docs, read_docs_index, slice_docs_for_query, sync_inbox_docs, DocSlice,
+    DocStatus, DocsSyncReport, EmbeddedDocRecord, SliceReport,
 };
 pub use error::{HarnessError, Result};
 pub use gate::{evaluate_diff_gate, GateOptions};

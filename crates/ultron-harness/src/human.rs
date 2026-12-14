@@ -255,6 +255,19 @@ pub fn summarize_codebase(graph: &SystemGraph, vision: &VisionDoc) -> CodebaseOv
         })
         .collect();
 
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    warnings.sort_by(|a, b| {
+        let rank = |s: &str| match s {
+            "high" => 0u8,
+            "medium" => 1u8,
+            _ => 2u8,
+        };
+        rank(&a.severity)
+            .cmp(&rank(&b.severity))
+            .then_with(|| a.title.cmp(&b.title))
+    });
+    let total_edges: usize = files.iter().map(|f| f.dependencies.len()).sum();
+
     let mut shared_files: Vec<FileCard> = files
         .iter()
         .filter(|f| f.caller_count > 0)
@@ -269,7 +282,7 @@ pub fn summarize_codebase(graph: &SystemGraph, vision: &VisionDoc) -> CodebaseOv
 
     CodebaseOverview {
         total_files: files.len(),
-        total_edges: graph.edge_count(),
+        total_edges,
         health_score,
         areas,
         shared_files,
