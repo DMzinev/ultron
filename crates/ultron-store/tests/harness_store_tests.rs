@@ -6,8 +6,8 @@ use ultron_core::{
     ExecutionMode, GateVerdict, PosixPath, StepStatus, StructuralRule, TelemetryEvent, VisionDoc,
 };
 use ultron_store::{
-    hash_vision_markdown, parse_vision_markdown, render_vision_markdown, NewStep, SqliteStore,
-    StoreError,
+    hash_vision_markdown, parse_vision_markdown, render_vision_markdown, NewChatMessage, NewStep,
+    SqliteStore, StoreError,
 };
 
 static NEXT_DIR_ID: AtomicU64 = AtomicU64::new(1);
@@ -68,12 +68,15 @@ fn test_migrations_v1_through_v4_idempotent() {
     let store2 = SqliteStore::open(&db_path).unwrap();
 
     let versions = store2.applied_migration_versions().unwrap();
-    assert_eq!(versions, vec![1, 2, 3, 4, 5]);
+    assert_eq!(versions, vec![1, 2, 3, 4, 5, 6]);
 
     assert!(store2.table_exists("repositories").unwrap());
     assert!(store2.table_exists("visions").unwrap());
     assert!(store2.table_exists("steps").unwrap());
     assert!(store2.table_exists("telemetry_events").unwrap());
+    assert!(store2.table_exists("chat_messages").unwrap());
+    assert!(store2.table_exists("focus_pins").unwrap());
+    assert!(store2.table_exists("cockpit_settings").unwrap());
     assert!(!store2.table_exists("lore_entities").unwrap());
 }
 
@@ -480,4 +483,102 @@ fn test_record_telemetry_and_summary() {
     assert_eq!(summary.gate_pass_count, 1);
     assert_eq!(summary.gate_fail_count, 1);
     assert_eq!(summary.total_blocked_count, 2);
+}
+
+#[test]
+fn test_cockpit_v6_chat_focus_settings_and_revision_invalidation() {
+    let store = SqliteStore::in_memory().unwrap();
+    store.ensure_repository("repo-1", "/tmp/repo-1").unwrap();
+
+    // Invalid posture / kind rejected cleanly
+    assert!(matches!(
+        store.update_cockpit_settings("repo-1", "yolo", false),
+        Err(StoreError::InvalidVision(_))
+    ));
+    assert!(matches!(
+        store.set_focus_pin("repo-1", "src/lib.rs", "unknown", true),
+        Err(StoreError::InvalidVision(_))
+    ));
+    assert!(matches!(
+        store.delete_chat_message("repo-1", 999),
+        Err(StoreError::NotFound(_))
+    ));
+
+    // Append 3 messages, delete NON-latest (m1) -> revision MUST change
+    let m1 = store
+        .append_chat_message(
+            "repo-1",
+            NewChatMessage {
+                role: "user".into(),
+                posture: "plan".into(),
+                content: "First".into(),
+                step_id: None,
+                metadata_json: "{}".into(),
+            },
+        )
+        .unwrap();
+    let _m2 = store
+        .append_chat_message(
+            "repo-1",
+            NewChatMessage {
+                role: "assistant".into(),
+                posture: "plan".into(),
+                content: "Second".into(),
+                step_id: None,
+                metadata_json: "{}".into(),
+            },
+        )
+        .unwrap();
+    let rev_before_cut = store.state_revision("repo-1").unwrap();
+    store.delete_chat_message("repo-1", m1.id).unwrap();
+    let rev_after_cut = store.state_revision("repo-1").unwrap();
+    assert_ne!(rev_before_cut, rev_after_cut);
+    assert_eq!(store.list_chat_messages("repo-1").unwrap().len(), 1);
+
+    // Pin swap changes revision deterministically
+    store.set_focus_pin("repo-1", "src/a.rs", "file", true).unwrap();
+    let rev_pin_a = store.state_revision("repo-1").unwrap();
+    store.set_focus_pin("repo-1", "src/a.rs", "file", false).unwrap();
+    store.set_focus_pin("repo-1", "src/b.rs", "file", true).unwrap();
+    let rev_pin_b = store.state_revision("repo-1").unwrap();
+    assert_ne!(rev_pin_a, rev_pin_b);
+
+    // Running + human_feedback re-run transition allowed when runner_pid is None
+    let step = store
+        .create_step(
+            "repo-1",
+            NewStep {
+                id: None,
+                title: "S1".into(),
+                intent: "Work".into(),
+                allowed_files: vec!["src/b.rs".into()],
+                forbidden_files: vec![],
+                acceptance_criteria: vec![],
+                verify_cmd: None,
+                token_budget: 0,
+            },
+        )
+        .unwrap();
+    store.approve_step_plan(&step.id).unwrap();
+    store
+        .start_step("repo-1", &step.id, ExecutionMode::Worktree, Some("ultron/s1"), Some(".ultron/worktrees/s1"), None)
+        .unwrap();
+    let verdict = GateVerdict {
+        passed: true,
+        blocking_reasons: vec![],
+        warnings: vec![],
+        touched_files: vec![PosixPath::new("src/b.rs")],
+        verify_exit_code: Some(0),
+        verify_output_tail: String::new(),
+        remediation_advice: String::new(),
+    };
+    store.mark_step_gated(&step.id, &verdict).unwrap();
+    store
+        .request_step_changes("repo-1", &step.id, "Flatten wrapper")
+        .unwrap();
+    let rerun = store
+        .start_step("repo-1", &step.id, ExecutionMode::Worktree, Some("ultron/s1"), Some(".ultron/worktrees/s1"), None)
+        .unwrap();
+    assert_eq!(rerun.status, StepStatus::Running);
+    assert_eq!(rerun.human_feedback.as_deref(), Some("Flatten wrapper"));
 }

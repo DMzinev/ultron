@@ -14,8 +14,8 @@ use crate::error::{McpError, Result};
 use crate::protocol::{ToolCallResult, ToolDefinition};
 use crate::RepoContext;
 
-const MAX_INLINE_FILE_BYTES: usize = 16 * 1024;
-const MAX_INLINE_TOTAL_BYTES: usize = 48 * 1024;
+const MAX_INLINE_FILE_BYTES: usize = 32 * 1024;
+const MAX_INLINE_TOTAL_BYTES: usize = 96 * 1024;
 
 pub struct ToolRegistry {
     definitions: Vec<ToolDefinition>,
@@ -303,6 +303,22 @@ fn handle_start_next_step(args: &Value, ctx: &RepoContext) -> Result<ToolCallRes
     } else {
         Default::default()
     };
+    let focus_candidates: Vec<String> = packet
+        .pinned_files
+        .iter()
+        .filter(|p| !target_files.contains_key(*p))
+        .cloned()
+        .collect();
+    let focus_files = if include_contents && !focus_candidates.is_empty() {
+        read_target_file_contents(
+            &ws.repo_root,
+            &focus_candidates,
+            MAX_INLINE_FILE_BYTES,
+            MAX_INLINE_TOTAL_BYTES,
+        )
+    } else {
+        Default::default()
+    };
 
     let next_action = if let Some(ref fb) = step.human_feedback {
         format!(
@@ -333,6 +349,9 @@ fn handle_start_next_step(args: &Value, ctx: &RepoContext) -> Result<ToolCallRes
         "packet": packet,
         "rendered_context": rendered,
         "target_file_contents": target_files,
+        "focus_file_contents": focus_files,
+        "focus_read_only": true,
+        "doc_slices": packet.doc_slices,
         "next_action": next_action,
     })))
 }
@@ -525,6 +544,7 @@ fn handle_get_surgical_context(args: &Value, ctx: &RepoContext) -> Result<ToolCa
     let mut payload = json!({
         "packet": packet,
         "rendered": rendered,
+        "doc_slices": packet.doc_slices,
     });
     if include_contents {
         let diff_root = step_diff_root(&ws.repo_root, &step);
@@ -534,7 +554,21 @@ fn handle_get_surgical_context(args: &Value, ctx: &RepoContext) -> Result<ToolCa
             MAX_INLINE_FILE_BYTES,
             MAX_INLINE_TOTAL_BYTES,
         );
+        let focus_candidates: Vec<String> = packet
+            .pinned_files
+            .iter()
+            .filter(|p| !contents.contains_key(*p))
+            .cloned()
+            .collect();
+        let focus_contents = read_target_file_contents(
+            &ws.repo_root,
+            &focus_candidates,
+            MAX_INLINE_FILE_BYTES,
+            MAX_INLINE_TOTAL_BYTES,
+        );
         payload["target_file_contents"] = json!(contents);
+        payload["focus_file_contents"] = json!(focus_contents);
+        payload["focus_read_only"] = json!(true);
     }
 
     Ok(json_result(payload))
@@ -566,10 +600,8 @@ fn handle_validate_diff(args: &Value, ctx: &RepoContext) -> Result<ToolCallResul
     };
 
     let cfg = HarnessConfig::load(&ws.repo_root)?;
-    let strict_heuristics = args
-        .get("strict_heuristics")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(cfg.strict_heuristics);
+    let strict_heuristics =
+        ws.effective_strict_heuristics(args.get("strict_heuristics").and_then(|v| v.as_bool()));
 
     let verdict = evaluate_diff_gate(
         &diff_root,

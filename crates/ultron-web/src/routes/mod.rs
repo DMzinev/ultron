@@ -1,5 +1,6 @@
 //! Control Room REST route handlers organized by domain: status/codebase, vision, steps, integrations.
 
+mod cockpit;
 mod integrations;
 mod steps;
 mod vision;
@@ -15,6 +16,11 @@ use ultron_harness::{summarize_codebase, HarnessConfig, BUILTIN_CLI_RUNNERS};
 
 use crate::{Result, WebAppState, WebError};
 
+pub use cockpit::{
+    delete_chat_message, get_cockpit, get_docs, get_focus_pins, post_clear_chat,
+    post_cockpit_grounding, post_cockpit_prompt, post_focus_pin, post_upload_doc,
+    put_cockpit_settings,
+};
 pub use integrations::{
     get_integrations, post_connect_client, post_toggle_hook, ConnectClientRequest,
     ToggleHookRequest,
@@ -64,7 +70,7 @@ pub(crate) fn find_repo_step(state: &WebAppState, step_id: &str) -> Result<PlanS
         .ok_or_else(|| WebError::NotFound(format!("Step '{step_id}' not found")))
 }
 
-fn collect_runner_options(cfg: &HarnessConfig) -> Vec<RunnerOption> {
+pub(crate) fn collect_runner_options(cfg: &HarnessConfig) -> Vec<RunnerOption> {
     let mut options = vec![
         RunnerOption {
             name: "packet".to_string(),

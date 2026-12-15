@@ -1,5 +1,6 @@
 //! SQLite WAL persistence layer for Ultron v2 harness state and SystemGraph snapshots.
 
+pub mod cockpit;
 pub mod error;
 pub mod migrations;
 pub mod steps;
@@ -15,8 +16,11 @@ use ultron_core::{
     SymbolKind, SymbolRecord, SystemGraph,
 };
 
+pub use cockpit::{
+    validate_pin_kind, validate_posture, ChatMessage, CockpitSettings, FocusPin, NewChatMessage,
+};
 pub use error::{Result, StoreError};
-pub use migrations::{run_migrations, SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4};
+pub use migrations::{run_migrations, SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V6};
 pub use steps::NewStep;
 pub use telemetry::TelemetrySummary;
 pub use vision::{hash_vision_markdown, parse_vision_markdown, render_vision_markdown};
@@ -86,8 +90,29 @@ impl SqliteStore {
             [repo_id],
             |row| row.get(0),
         )?;
+        let chat_sig: String = conn.query_row(
+            "SELECT COUNT(*) || ':' || COALESCE(MAX(id), 0) || ':' || COALESCE(SUM(id), 0) FROM chat_messages WHERE repo_id = ?1",
+            [repo_id],
+            |row| row.get(0),
+        )?;
+        let focus_sig: String = conn
+            .query_row(
+                "SELECT COALESCE(GROUP_CONCAT(item, ','), '') FROM (SELECT kind || ':' || path AS item FROM focus_pins WHERE repo_id = ?1 ORDER BY kind ASC, path ASC)",
+                [repo_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or_default();
+        let settings_sig: String = conn
+            .query_row(
+                "SELECT COALESCE(posture, 'plan') || ':' || COALESCE(strict_gate, 0) || ':' || COALESCE(updated_at, '') FROM cockpit_settings WHERE repo_id = ?1",
+                [repo_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or_default();
         Ok(format!(
-            "{vision_sig}|{step_count}:{step_updated}|{telemetry_count}"
+            "{vision_sig}|{step_count}:{step_updated}|{telemetry_count}|{chat_sig}|{focus_sig}|{settings_sig}"
         ))
     }
 

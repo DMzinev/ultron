@@ -4,37 +4,12 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
-use serde::{Deserialize, Serialize};
-use ultron_core::{PlanStep, PosixPath, StructuralRule, SymbolRecord, SystemGraph, VisionDoc};
+use ultron_core::{PlanStep, PosixPath, SymbolRecord, SystemGraph, VisionDoc};
 
+use crate::docs::DocSlice;
 use crate::error::{HarnessError, Result};
+pub use crate::renderers::SurgicalPacket;
 use crate::renderers::{render_packet, PacketFormat};
-
-/// Token-budgeted surgical context packet compiled for a single step.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SurgicalPacket {
-    pub step_id: String,
-    #[serde(default)]
-    pub step_title: String,
-    #[serde(default)]
-    pub step_intent: String,
-    pub vision_summary: String,
-    pub non_goals: Vec<String>,
-    pub structural_rules: Vec<StructuralRule>,
-    pub allowed_files: Vec<String>,
-    pub forbidden_files: Vec<String>,
-    pub acceptance_criteria: Vec<String>,
-    pub verify_cmd: Option<String>,
-    pub prior_remediation: Option<String>,
-    #[serde(default)]
-    pub human_feedback: Option<String>,
-    pub target_signatures: Vec<String>,
-    pub caller_signatures: Vec<String>,
-    pub dependency_signatures: Vec<String>,
-    pub packet_tokens: usize,
-    pub neighborhood_baseline_tokens: usize,
-    pub compression_pct: f64,
-}
 
 /// Auto-detect repository verification command from standard project manifests.
 pub fn detect_verify_command(repo_root: &Path) -> Option<String> {
@@ -81,8 +56,101 @@ pub(crate) fn compile_glob_set(patterns: &[String]) -> Result<GlobSet> {
     })
 }
 
-fn has_glob_meta(pattern: &str) -> bool {
+pub(crate) fn has_glob_meta(pattern: &str) -> bool {
     pattern.contains(['*', '?', '[', '{'])
+}
+
+pub(crate) fn tokenize_identifier(input: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    for seg in input.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if seg.is_empty() {
+            continue;
+        }
+        let chars: Vec<char> = seg.chars().collect();
+        let mut start = 0usize;
+        for i in 1..chars.len() {
+            let prev = chars[i - 1];
+            let cur = chars[i];
+            let next_lower = chars.get(i + 1).is_some_and(|c| c.is_ascii_lowercase());
+            if (prev.is_ascii_lowercase() && cur.is_ascii_uppercase())
+                || (prev.is_ascii_uppercase() && cur.is_ascii_uppercase() && next_lower)
+            {
+                let piece: String = chars[start..i].iter().collect();
+                if piece.len() >= 2 {
+                    tokens.push(piece.to_ascii_lowercase());
+                }
+                start = i;
+            }
+        }
+        let tail: String = chars[start..].iter().collect();
+        if tail.len() >= 2 {
+            tokens.push(tail.to_ascii_lowercase());
+        }
+    }
+    tokens
+}
+
+pub(crate) fn token_matches_keyword(tokens: &[String], kw: &str) -> bool {
+    tokens.iter().any(|tok| {
+        tok == kw
+            || (kw.len() >= 4 && tok.len() >= 4 && (tok.starts_with(kw) || kw.starts_with(tok)))
+    })
+}
+
+pub(crate) fn extract_positive_keywords(goal: &str) -> Vec<String> {
+    let lower = goal.to_ascii_lowercase();
+    let positive_part = [
+        "without breaking",
+        "without touching",
+        "do not touch",
+        "don't touch",
+        "except ",
+        "avoid ",
+    ]
+    .iter()
+    .filter_map(|marker| lower.find(marker))
+    .min()
+    .map(|idx| &lower[..idx])
+    .unwrap_or(&lower);
+
+    const STOPWORDS: &[&str] = &[
+        "the",
+        "and",
+        "for",
+        "with",
+        "into",
+        "from",
+        "that",
+        "this",
+        "add",
+        "fix",
+        "update",
+        "make",
+        "clean",
+        "things",
+        "code",
+        "file",
+        "files",
+        "change",
+        "changes",
+        "support",
+        "implement",
+        "build",
+        "create",
+        "remove",
+        "refactor",
+        "using",
+        "need",
+        "want",
+    ];
+
+    let mut keywords = Vec::new();
+    for raw in positive_part.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if raw.len() >= 3 && !STOPWORDS.contains(&raw) && !keywords.contains(&raw.to_string()) {
+            keywords.push(raw.to_string());
+        }
+    }
+    keywords
 }
 
 fn resolve_target_files(
@@ -177,7 +245,13 @@ fn trim_to_budget(packet: &mut SurgicalPacket, budget: usize) {
         if packet.dependency_signatures.pop().is_some() {
             continue;
         }
+        if packet.doc_slices.pop().is_some() {
+            continue;
+        }
         if packet.caller_signatures.pop().is_some() {
+            continue;
+        }
+        if packet.pinned_files.pop().is_some() {
             continue;
         }
         if packet.acceptance_criteria.pop().is_some() {
@@ -234,6 +308,18 @@ pub fn compile_surgical_context(
     graph: &SystemGraph,
     vision: &VisionDoc,
     step: &PlanStep,
+) -> Result<SurgicalPacket> {
+    compile_surgical_context_with_focus(repo_root, graph, vision, step, &[], &[])
+}
+
+/// Compile a token-budgeted surgical context packet enriched with read-only pinned focus paths and `.ultron/docs` slices.
+pub fn compile_surgical_context_with_focus(
+    repo_root: &Path,
+    graph: &SystemGraph,
+    vision: &VisionDoc,
+    step: &PlanStep,
+    pinned_files: &[String],
+    doc_slices: &[DocSlice],
 ) -> Result<SurgicalPacket> {
     let target_set = resolve_target_files(graph, &step.allowed_files)?;
 
@@ -307,6 +393,18 @@ pub fn compile_surgical_context(
         .clone()
         .or_else(|| detect_verify_command(repo_root));
 
+    let norm_pinned: Vec<String> = pinned_files
+        .iter()
+        .map(|p| PosixPath::new(p.trim()).as_str().to_string())
+        .filter(|p| !p.is_empty())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let rendered_slices: Vec<String> = doc_slices
+        .iter()
+        .map(|s| format!("### {} — {}\n{}", s.doc_path, s.heading, s.content.trim()))
+        .collect();
+
     let mut packet = SurgicalPacket {
         step_id: step.id.clone(),
         step_title: step.title.clone(),
@@ -320,6 +418,8 @@ pub fn compile_surgical_context(
         verify_cmd,
         prior_remediation,
         human_feedback: step.human_feedback.clone(),
+        pinned_files: norm_pinned,
+        doc_slices: rendered_slices,
         target_signatures: collect_signatures(graph, &target_list, true),
         caller_signatures: collect_signatures(graph, &caller_list, false),
         dependency_signatures: collect_signatures(graph, &dep_list, false),

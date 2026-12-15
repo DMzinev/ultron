@@ -1,7 +1,50 @@
 //! Unified diff parser and deterministic in-memory patch splicer.
 
+use std::path::Path;
+
+use petgraph::visit::EdgeRef;
+use ultron_core::{Language, PosixPath, SystemGraph};
+
 use crate::error::{HarnessError, Result};
-use ultron_core::PosixPath;
+
+/// Return true if tree-sitter AST extraction supports `lang`.
+pub(crate) fn is_supported_ast_language(lang: Language) -> bool {
+    matches!(
+        lang,
+        Language::Rust
+            | Language::Python
+            | Language::TypeScript
+            | Language::JavaScript
+            | Language::Go
+            | Language::Java
+            | Language::C
+            | Language::Cpp
+            | Language::Sql
+    )
+}
+
+/// Load `file` from `HEAD` inside `repo_root` for diff/AST comparison.
+pub(crate) fn load_head_file_content(repo_root: &Path, file: &PosixPath) -> Option<String> {
+    let out =
+        crate::worktree::run_git(repo_root, &["show", &format!("HEAD:{}", file.as_str())]).ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Remove all outgoing edges from `file` inside a working `SystemGraph`.
+pub(crate) fn clear_outgoing_edges(graph: &mut SystemGraph, file: &PosixPath) {
+    if let Some(&idx) = graph.node_indices.get(file) {
+        let outgoing: Vec<_> = graph
+            .graph
+            .edges_directed(idx, petgraph::Direction::Outgoing)
+            .map(|e| e.id())
+            .collect();
+        for eid in outgoing {
+            graph.graph.remove_edge(eid);
+        }
+    }
+}
 
 /// Analysis of a unified diff patch.
 #[derive(Debug, Clone, PartialEq)]

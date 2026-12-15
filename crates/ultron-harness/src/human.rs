@@ -11,11 +11,14 @@ use ultron_core::{
 };
 use ultron_parser::parse_source;
 
-use crate::context::{compile_glob_set, detect_verify_command};
-use crate::diff::{
-    apply_patch_in_memory, extract_file_patch, is_file_deleted_in_diff, parse_unified_diff,
+use crate::context::{
+    compile_glob_set, detect_verify_command, extract_positive_keywords, token_matches_keyword,
+    tokenize_identifier,
 };
-use crate::gate::{is_supported_ast_language, load_head_file_content};
+use crate::diff::{
+    apply_patch_in_memory, extract_file_patch, is_file_deleted_in_diff, is_supported_ast_language,
+    load_head_file_content, parse_unified_diff,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodebaseOverview {
@@ -501,29 +504,60 @@ pub fn summarize_diff_changes(
     out
 }
 
-/// Convert a technical `GateVerdict` into 4 plain-English safety checks for the Review tab.
+/// Convert a technical `GateVerdict` into 4 plain-English safety checks (plus a 5th `quality`
+/// check when strict/quality rules fail so `!verdict.passed` can never look all-green).
 pub fn humanize_gate_verdict(verdict: &GateVerdict, step: &PlanStep) -> Vec<PlainCheck> {
-    let matching = |needles: &[&str]| -> Vec<String> {
-        verdict
-            .blocking_reasons
-            .iter()
-            .filter(|r| {
-                let low = r.to_ascii_lowercase();
-                needles.iter().any(|n| low.contains(n))
-            })
-            .cloned()
-            .collect()
-    };
-
-    let scope_hits = matching(&["allowed_files", "forbidden_files", "vision.md"]);
-    let rule_hits = matching(&[
-        "protected",
+    let scope_needles = [
+        "allowed_files",
+        "forbidden_files",
+        "protected vision file",
+        "cannot be modified during a step",
+    ];
+    let rule_needles = [
+        "protected path",
+        "matches a protected",
         "forbid_import",
+        "forbidden import",
         "max_complexity",
+        "max complexity",
         "vision lock",
-    ]);
-    let dep_hits = matching(&["cycle", "circular"]);
-    let test_hits = matching(&["verification", "verify"]);
+        "vision is unlocked",
+        "vision file",
+    ];
+    let dep_needles = ["cycle", "circular"];
+    let test_needles = ["verification", "verify"];
+
+    let matches_any = |low: &str, needles: &[&str]| needles.iter().any(|n| low.contains(n));
+
+    let mut scope_hits = Vec::new();
+    let mut rule_hits = Vec::new();
+    let mut dep_hits = Vec::new();
+    let mut test_hits = Vec::new();
+    let mut other_hits = Vec::new();
+
+    for reason in &verdict.blocking_reasons {
+        let low = reason.to_ascii_lowercase();
+        let mut matched = false;
+        if matches_any(&low, &scope_needles) {
+            scope_hits.push(reason.clone());
+            matched = true;
+        }
+        if matches_any(&low, &rule_needles) {
+            rule_hits.push(reason.clone());
+            matched = true;
+        }
+        if matches_any(&low, &dep_needles) {
+            dep_hits.push(reason.clone());
+            matched = true;
+        }
+        if matches_any(&low, &test_needles) {
+            test_hits.push(reason.clone());
+            matched = true;
+        }
+        if !matched {
+            other_hits.push(reason.clone());
+        }
+    }
 
     let test_failed = verdict.verify_exit_code.is_some_and(|c| c != 0) || !test_hits.is_empty();
     let test_detail = if test_failed {
@@ -541,7 +575,7 @@ pub fn humanize_gate_verdict(verdict: &GateVerdict, step: &PlanStep) -> Vec<Plai
         "No test command configured".to_string()
     };
 
-    vec![
+    let mut checks = vec![
         PlainCheck {
             id: "scope".to_string(),
             label: "Stayed inside approved files".to_string(),
@@ -578,63 +612,23 @@ pub fn humanize_gate_verdict(verdict: &GateVerdict, step: &PlanStep) -> Vec<Plai
             passed: !test_failed,
             detail: test_detail,
         },
-    ]
-}
-
-fn extract_positive_keywords(goal: &str) -> Vec<String> {
-    let lower = goal.to_ascii_lowercase();
-    let positive_part = [
-        "without breaking",
-        "without touching",
-        "do not touch",
-        "don't touch",
-        "except ",
-        "avoid ",
-    ]
-    .iter()
-    .filter_map(|marker| lower.find(marker))
-    .min()
-    .map(|idx| &lower[..idx])
-    .unwrap_or(&lower);
-
-    const STOPWORDS: &[&str] = &[
-        "the",
-        "and",
-        "for",
-        "with",
-        "into",
-        "from",
-        "that",
-        "this",
-        "add",
-        "fix",
-        "update",
-        "make",
-        "clean",
-        "things",
-        "code",
-        "file",
-        "files",
-        "change",
-        "changes",
-        "support",
-        "implement",
-        "build",
-        "create",
-        "remove",
-        "refactor",
-        "using",
-        "need",
-        "want",
     ];
 
-    let mut keywords = Vec::new();
-    for raw in positive_part.split(|c: char| !c.is_ascii_alphanumeric()) {
-        if raw.len() >= 3 && !STOPWORDS.contains(&raw) && !keywords.contains(&raw.to_string()) {
-            keywords.push(raw.to_string());
-        }
+    let all_base_passed = checks.iter().all(|c| c.passed);
+    if !other_hits.is_empty() || (!verdict.passed && all_base_passed) {
+        checks.push(PlainCheck {
+            id: "quality".to_string(),
+            label: "Code quality & safety".to_string(),
+            passed: false,
+            detail: if other_hits.is_empty() {
+                "Guardrail check blocked this change — inspect the raw gate details.".to_string()
+            } else {
+                other_hits.join("; ")
+            },
+        });
     }
-    keywords
+
+    checks
 }
 
 fn step_title_from_goal(goal: &str, area: &str, step_count: usize, idx: usize) -> String {
@@ -671,9 +665,30 @@ pub fn propose_steps_from_goal(
     vision: &VisionDoc,
     goal: &str,
 ) -> Vec<ProposedStep> {
+    propose_steps_with_focus(repo_root, graph, vision, goal, &[])
+}
+
+/// Propose 1-3 concrete `Draft` steps prioritizing safe, non-protected pinned focus files.
+pub fn propose_steps_with_focus(
+    repo_root: &Path,
+    graph: &SystemGraph,
+    vision: &VisionDoc,
+    goal: &str,
+    pinned_files: &[String],
+) -> Vec<ProposedStep> {
     let (forbidden_files, protected_set) = protected_patterns_and_set(vision);
     let verify_cmd = detect_verify_command(repo_root);
     let keywords = extract_positive_keywords(goal);
+
+    let safe_pinned: BTreeSet<String> = pinned_files
+        .iter()
+        .map(|p| PosixPath::new(p.trim()).as_str().to_string())
+        .filter(|p| {
+            !p.is_empty()
+                && !protected_set.is_match(p)
+                && graph.files.contains_key(&PosixPath::new(p))
+        })
+        .collect();
 
     let mut non_protected: Vec<String> = graph
         .files
@@ -697,31 +712,32 @@ pub fn propose_steps_from_goal(
     let mut scored: Vec<(usize, String, Vec<String>)> = non_protected
         .iter()
         .filter_map(|path| {
-            let path_low = path.to_ascii_lowercase();
-            let syms_low: Vec<String> = graph
+            let path_tokens = tokenize_identifier(path);
+            let syms_tokens: Vec<String> = graph
                 .symbols
                 .get(&PosixPath::new(path))
                 .map(|list| {
                     list.iter()
-                        .map(|s| {
-                            s.qualified_name
-                                .as_deref()
-                                .unwrap_or(&s.name)
-                                .to_ascii_lowercase()
+                        .flat_map(|s| {
+                            tokenize_identifier(s.qualified_name.as_deref().unwrap_or(&s.name))
                         })
                         .collect()
                 })
                 .unwrap_or_default();
 
-            let mut score = 0usize;
+            let is_pinned = safe_pinned.contains(path);
+            let mut score = usize::from(is_pinned) * 4;
             let mut matched_terms = Vec::new();
             for kw in &keywords {
-                let in_path = path_low.contains(kw);
-                let in_sym = syms_low.iter().any(|s| s.contains(kw));
+                let in_path = token_matches_keyword(&path_tokens, kw);
+                let in_sym = token_matches_keyword(&syms_tokens, kw);
                 if in_path || in_sym {
                     matched_terms.push(kw.clone());
                     score += if in_path { 3 } else { 0 } + if in_sym { 2 } else { 0 };
                 }
+            }
+            if is_pinned && matched_terms.is_empty() {
+                matched_terms.push("pinned focus".to_string());
             }
             (score > 0).then(|| (score, path.clone(), matched_terms))
         })

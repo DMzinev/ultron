@@ -34,10 +34,10 @@ fn hook_status_str(status: HookStatus) -> &'static str {
     }
 }
 
-pub async fn get_integrations(State(state): State<Arc<WebAppState>>) -> Result<Json<Value>> {
-    let status = pre_commit_hook_status(&state.repo_root).unwrap_or(HookStatus::NotInstalled);
+pub(crate) fn build_integrations_value(repo_root: &std::path::Path) -> Value {
+    let status = pre_commit_hook_status(repo_root).unwrap_or(HookStatus::NotInstalled);
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ultron"));
-    let generic_snippet = McpInstaller::connect_client("generic", &state.repo_root, false, &exe)
+    let generic_snippet = McpInstaller::connect_client("generic", repo_root, false, &exe)
         .map(|o| o.snippet)
         .unwrap_or_default();
 
@@ -54,12 +54,12 @@ pub async fn get_integrations(State(state): State<Arc<WebAppState>>) -> Result<J
     let clients = client_specs
         .into_iter()
         .filter_map(|(id, label)| {
-            let (path, global) = McpInstaller::client_config_target(id, &state.repo_root)?;
+            let (path, global) = McpInstaller::client_config_target(id, repo_root)?;
             Some(json!({
                 "id": id,
                 "label": label,
                 "global": global,
-                "connected": McpInstaller::is_client_configured(id, &state.repo_root),
+                "connected": McpInstaller::is_client_configured(id, repo_root),
                 "config_path": path.to_string_lossy(),
             }))
         })
@@ -67,12 +67,16 @@ pub async fn get_integrations(State(state): State<Arc<WebAppState>>) -> Result<J
 
     let starter_prompt = "Call Ultron MCP `start_next_step` (or `get_codebase_overview` + `propose_plan` if no approved step exists), validate live edits with `validate_diff`, and finish with `record_step_result`.";
 
-    Ok(Json(json!({
+    json!({
         "hook_status": hook_status_str(status),
         "clients": clients,
         "generic_snippet": generic_snippet,
         "starter_prompt": starter_prompt,
-    })))
+    })
+}
+
+pub async fn get_integrations(State(state): State<Arc<WebAppState>>) -> Result<Json<Value>> {
+    Ok(Json(build_integrations_value(&state.repo_root)))
 }
 
 pub async fn post_connect_client(

@@ -427,3 +427,40 @@ pub async fn execute_api_runner_with_config(
 
     unreachable!("attempt loop always returns on final attempt")
 }
+
+/// Request a read-only architectural critique using `[api]` / `ULTRON_API_*` settings.
+pub async fn request_challenge_critique(
+    cfg: &HarnessConfig,
+    system_prompt: &str,
+    user_prompt: &str,
+) -> Result<String> {
+    let api_cfg = ApiRunnerConfig::from_env_and_config(cfg)?;
+    let timeout = cfg.timeout_secs.clamp(1, 30);
+    request_challenge_critique_with_config(&api_cfg, timeout, system_prompt, user_prompt).await
+}
+
+/// Execute a bounded challenge critique against an explicit `ApiRunnerConfig` (for race-free tests).
+pub async fn request_challenge_critique_with_config(
+    api_cfg: &ApiRunnerConfig,
+    timeout_secs: u64,
+    system_prompt: &str,
+    user_prompt: &str,
+) -> Result<String> {
+    if api_cfg.api_key.trim().is_empty() {
+        return Err(HarnessError::RunnerFailed(
+            "Missing API key: set ULTRON_API_KEY or [api].api_key in .ultron/config.toml"
+                .to_string(),
+        ));
+    }
+    let bounded_timeout = timeout_secs.clamp(1, 30);
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(bounded_timeout))
+        .build()
+        .map_err(|e| HarnessError::RunnerFailed(format!("Failed to build HTTP client: {e}")))?;
+
+    let messages = vec![
+        json!({ "role": "system", "content": system_prompt }),
+        json!({ "role": "user", "content": user_prompt }),
+    ];
+    request_completion(&client, api_cfg, &messages).await
+}

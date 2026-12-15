@@ -393,18 +393,9 @@ fn test_dogfood_ultron_live_graph_truth_and_health() {
     );
 
     let cycles = ultron_core::detect_cycles(&graph);
-    let barrel_cycles: Vec<_> = cycles
-        .iter()
-        .filter(|cycle| {
-            cycle.iter().any(|p| {
-                let s = p.as_str();
-                s.ends_with("/lib.rs") || s.ends_with("/mod.rs") || s == "lib.rs" || s == "mod.rs"
-            })
-        })
-        .collect();
     assert!(
-        barrel_cycles.is_empty(),
-        "dogfooding ultron-live must have zero fabricated barrel cycles, got: {barrel_cycles:?}"
+        cycles.is_empty(),
+        "dogfooding ultron-live must have zero circular dependencies, got: {cycles:?}"
     );
 
     assert!(
@@ -419,4 +410,75 @@ fn test_dogfood_ultron_live_graph_truth_and_health() {
         "health_score should reflect real complexity warnings instead of 100%, got {}",
         overview.health_score
     );
+}
+
+#[test]
+fn test_humanize_gate_verdict_never_false_green_and_classifies_rules() {
+    let step = sample_step();
+
+    // Unlocked/dirty vision must fail `rules`, never `scope`, even if reason mentions `.ultron/vision.md`.
+    let unlocked = GateVerdict {
+        passed: false,
+        blocking_reasons: vec![
+            "Vision is unlocked; lock .ultron/vision.md before executing or gating steps.".into(),
+        ],
+        warnings: vec![],
+        touched_files: vec![PosixPath::new("src/pricing.py")],
+        verify_exit_code: None,
+        verify_output_tail: String::new(),
+        remediation_advice: String::new(),
+    };
+    let unlocked_checks = humanize_gate_verdict(&unlocked, &step);
+    assert_eq!(unlocked_checks.len(), 4);
+    assert!(unlocked_checks.iter().find(|c| c.id == "scope").unwrap().passed);
+    assert!(!unlocked_checks.iter().find(|c| c.id == "rules").unwrap().passed);
+
+    // Space-formatted ForbidImport & MaxComplexity rules must fail `rules`.
+    let rule_block = GateVerdict {
+        passed: false,
+        blocking_reasons: vec![
+            "Max complexity limit exceeded in 'src/pricing.py::calc': cyclomatic complexity 25 > max 10.".into(),
+            "Forbidden import rule (ui/** -> db/**) violated: 'ui/view.py' imports 'db/repo.py'.".into(),
+        ],
+        warnings: vec![],
+        touched_files: vec![],
+        verify_exit_code: None,
+        verify_output_tail: String::new(),
+        remediation_advice: String::new(),
+    };
+    let rule_checks = humanize_gate_verdict(&rule_block, &step);
+    assert_eq!(rule_checks.len(), 4);
+    assert!(!rule_checks.iter().find(|c| c.id == "rules").unwrap().passed);
+
+    // Strict heuristic blocks (OverAbstracted, breaking signatures, phantom imports, empty catch) must add failing `quality` check.
+    let strict_block = GateVerdict {
+        passed: false,
+        blocking_reasons: vec![
+            "Over-abstracted diff: added single-use PaymentTrait and passthrough wrapper".into(),
+            "Breaking public signature: 'quote_order' in 'src/pricing.py' changed".into(),
+        ],
+        warnings: vec![],
+        touched_files: vec![PosixPath::new("src/pricing.py")],
+        verify_exit_code: Some(0),
+        verify_output_tail: "ok".into(),
+        remediation_advice: String::new(),
+    };
+    let strict_checks = humanize_gate_verdict(&strict_block, &step);
+    assert_eq!(strict_checks.len(), 5);
+    let q = strict_checks.iter().find(|c| c.id == "quality").unwrap();
+    assert!(!q.passed);
+    assert!(q.detail.contains("Over-abstracted diff"));
+
+    // Fallback: `!passed` with empty `blocking_reasons` still emits failing `quality` check.
+    let empty_fail = GateVerdict {
+        passed: false,
+        blocking_reasons: vec![],
+        warnings: vec![],
+        touched_files: vec![],
+        verify_exit_code: None,
+        verify_output_tail: String::new(),
+        remediation_advice: String::new(),
+    };
+    let empty_checks = humanize_gate_verdict(&empty_fail, &step);
+    assert!(empty_checks.iter().any(|c| !c.passed));
 }

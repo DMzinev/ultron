@@ -83,6 +83,8 @@ fn sample_packet(step_id: &str) -> SurgicalPacket {
         verify_cmd: Some("cargo test".to_string()),
         prior_remediation: None,
         human_feedback: None,
+        pinned_files: Vec::new(),
+        doc_slices: Vec::new(),
         target_signatures: vec!["src/lib.rs: pub fn hello() -> i32".to_string()],
         caller_signatures: Vec::new(),
         dependency_signatures: Vec::new(),

@@ -815,10 +815,21 @@ fn test_embedded_spa_lean_zero_jargon_and_zero_game_assets() {
             );
         }
         if name == "index.html" {
-            for tab in ["Understand", "Plan", "Review", "Rules"] {
+            for landmark in [
+                "Prompt &amp; Steering",
+                "Grounding &amp; Abstraction",
+                "Focus Context",
+                "Challenge (Read-Only)",
+            ] {
                 assert!(
-                    content.contains(tab),
-                    "index.html must expose human tab '{tab}'"
+                    content.contains(landmark),
+                    "index.html must expose 2-layer cockpit landmark '{landmark}'"
+                );
+            }
+            for old_tab in ["tab-understand", "tab-plan", "tab-review", "tab-rules"] {
+                assert!(
+                    !content.contains(old_tab),
+                    "index.html must not keep legacy 4-tab layout marker '{old_tab}'"
                 );
             }
         }
@@ -949,6 +960,252 @@ async fn test_web_revision_feedback_and_honest_direct_mode_accept_discard() {
         fs::read_to_string(repo.join("NOTES.txt")).unwrap(),
         "user personal notes\n"
     );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn test_cockpit_prompt_focus_upload_grounding_and_concurrent_cancel() {
+    let temp = TempRepo::new("cockpit-v3");
+    let repo = temp.path();
+    init_rust_git_repo(repo);
+    write_starter_vision(repo);
+
+    // Add an extra helper file and an API runner profile that sleeps briefly to test Cancel non-deadlock
+    fs::write(
+        repo.join("src/pricing.rs"),
+        "pub fn apply_discount(v: i32) -> i32 {\n    v - 1\n}\n",
+    )
+    .unwrap();
+    git(repo, &["add", "src/pricing.rs"]);
+    git(repo, &["commit", "-m", "add pricing"]);
+
+    let slow_cfg = if cfg!(windows) {
+        r#"[runners.slow_runner]
+command = "powershell"
+args = ["-NoProfile", "-Command", "Start-Sleep -Seconds 3"]
+allow_auto_edit = true
+"#
+    } else {
+        r#"[runners.slow_runner]
+command = "sh"
+args = ["-c", "sleep 3"]
+allow_auto_edit = true
+"#
+    };
+    fs::write(repo.join(".ultron/config.toml"), slow_cfg).unwrap();
+
+    let (base, server) = spawn_test_server(repo).await;
+    let client = reqwest::Client::new();
+
+    // 1. Bootstrap GET /api/v1/cockpit
+    let boot: Value = client
+        .get(format!("{base}/api/v1/cockpit"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(boot["settings"]["posture"], "plan");
+    assert_eq!(boot["settings"]["strict_gate"], false);
+    assert!(boot["chat"].as_array().unwrap().is_empty());
+
+    // 2. Focus validation rejects traversal & globs with 400, pins valid file
+    let bad_focus = client
+        .post(format!("{base}/api/v1/focus"))
+        .json(&json!({ "path": "../Cargo.toml", "kind": "file", "pinned": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_focus.status(), StatusCode::BAD_REQUEST);
+
+    let ok_focus = client
+        .post(format!("{base}/api/v1/focus"))
+        .json(&json!({ "path": "src/pricing.rs", "kind": "file", "pinned": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_focus.status(), StatusCode::OK);
+    assert_eq!(ok_focus.json::<Value>().await.unwrap()["pins"].as_array().unwrap().len(), 1);
+
+    // 3. Upload validation rejects traversal / dotfiles / reserved names / bad base64 -> 400
+    for bad_payload in [
+        json!({ "filename": "../evil.md", "content": "hi" }),
+        json!({ "filename": ".hidden.md", "content": "hi" }),
+        json!({ "filename": "CON.txt", "content": "hi" }),
+        json!({ "filename": "ok.md", "content_base64": "not*base64!" }),
+    ] {
+        let resp = client
+            .post(format!("{base}/api/v1/docs/upload"))
+            .json(&bad_payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "expected 400 for {bad_payload}");
+    }
+
+    // Valid upload (.md UTF-8 + base64 PDF needs_ocr)
+    let up_md = client
+        .post(format!("{base}/api/v1/docs/upload"))
+        .json(&json!({
+            "filename": "pricing-spec.md",
+            "content": "# Pricing Spec\n\n## Discounts\nUse apply_discount safely.\n"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(up_md.status(), StatusCode::OK);
+    let up_md_json: Value = up_md.json().await.unwrap();
+    assert_eq!(up_md_json["total_files"].as_u64(), Some(1));
+
+    // "%PDF" in base64 = "JVBERg=="
+    let up_pdf = client
+        .post(format!("{base}/api/v1/docs/upload"))
+        .json(&json!({
+            "filename": "scan.pdf",
+            "content_base64": "JVBERg=="
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(up_pdf.status(), StatusCode::OK);
+    let up_pdf_json: Value = up_pdf.json().await.unwrap();
+    assert!(up_pdf_json["docs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d["slug"] == "scan" && d["status"] == "needs_ocr"));
+
+    // 4. Empty prompt -> 400; invalid posture -> 400
+    let empty_p = client
+        .post(format!("{base}/api/v1/cockpit/prompt"))
+        .json(&json!({ "message": "   ", "posture": "challenge" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty_p.status(), StatusCode::BAD_REQUEST);
+
+    let bad_set = client
+        .put(format!("{base}/api/v1/cockpit/settings"))
+        .json(&json!({ "posture": "invalid", "strict_gate": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_set.status(), StatusCode::BAD_REQUEST);
+
+    // 5. Challenge mode is strictly read-only (0 steps created) & degrades offline cleanly
+    let ch_resp = client
+        .post(format!("{base}/api/v1/cockpit/prompt"))
+        .json(&json!({ "message": "update apply_discount in pricing", "posture": "challenge" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ch_resp.status(), StatusCode::OK);
+    let ch_json: Value = ch_resp.json().await.unwrap();
+    assert!(ch_json["steps"].as_array().unwrap().is_empty());
+    let steps_now: Vec<PlanStep> = client
+        .get(format!("{base}/api/v1/steps"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(steps_now.is_empty(), "challenge must create zero steps");
+
+    // 6. Plan mode creates focus-anchored Draft step; Cut non-latest msg & Clear work cleanly
+    let pl_resp: Value = client
+        .post(format!("{base}/api/v1/cockpit/prompt"))
+        .json(&json!({ "message": "update apply_discount in pricing", "posture": "plan" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!pl_resp["steps"].as_array().unwrap().is_empty());
+    let first_msg_id = ch_json["user_message"]["id"].as_i64().unwrap();
+    let cut_resp = client
+        .delete(format!("{base}/api/v1/chat/{first_msg_id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cut_resp.status(), StatusCode::OK);
+
+    // 7. Lock vision, approve step, verify diff abstraction field + concurrent Run + Cancel does NOT deadlock!
+    client.post(format!("{base}/api/v1/vision/lock")).send().await.unwrap();
+    let step_id = pl_resp["steps"][0]["id"].as_str().unwrap().to_string();
+    client
+        .post(format!("{base}/api/v1/steps/{step_id}/approve-plan"))
+        .send()
+        .await
+        .unwrap();
+
+    // Non-running/gated step diff returns abstraction == null
+    let pre_diff: Value = client
+        .get(format!("{base}/api/v1/steps/{step_id}/diff"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pre_diff["abstraction"], Value::Null);
+
+    // Start slow_runner in background, wait until Running, then Cancel immediately -> must finish cleanly!
+    let base_clone = base.clone();
+    let sid_clone = step_id.clone();
+    let run_handle = tokio::spawn(async move {
+        let c = reqwest::Client::new();
+        c.post(format!("{base_clone}/api/v1/steps/{sid_clone}/run"))
+            .json(&json!({ "runner": "slow_runner" }))
+            .send()
+            .await
+    });
+
+    let mut saw_running = false;
+    for _ in 0..40 {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let st_list: Vec<PlanStep> = client
+            .get(format!("{base}/api/v1/steps"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if st_list.iter().any(|s| s.id == step_id && s.status == StepStatus::Running) {
+            saw_running = true;
+            break;
+        }
+    }
+    assert!(saw_running, "step never entered Running state");
+
+    let start_abort = std::time::Instant::now();
+    let abort_resp = client
+        .post(format!("{base}/api/v1/steps/{step_id}/abort"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(abort_resp.status(), StatusCode::OK);
+    // Cancel must NOT deadlock waiting 3 seconds for slow_runner!
+    assert!(start_abort.elapsed().as_secs_f64() < 2.2);
+
+    let run_res = run_handle.await.unwrap().unwrap();
+    assert_eq!(run_res.status(), StatusCode::CONFLICT);
+    assert!(
+        !repo.join(".ultron/worktrees").join(&step_id).exists(),
+        "aborted worktree must be cleaned up"
+    );
+
+    // Clear chat resets cleanly
+    let clr = client
+        .post(format!("{base}/api/v1/chat/clear"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(clr.status(), StatusCode::OK);
 
     server.abort();
 }

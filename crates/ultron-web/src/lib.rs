@@ -7,9 +7,10 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use axum::extract::DefaultBodyLimit;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use serde_json::json;
 use thiserror::Error;
@@ -210,6 +211,21 @@ pub fn create_router(state: Arc<WebAppState>) -> Router {
         .route("/api/v1/integrations", get(routes::get_integrations))
         .route("/api/v1/connect", post(routes::post_connect_client))
         .route("/api/v1/hook", post(routes::post_toggle_hook))
+        .route("/api/v1/cockpit", get(routes::get_cockpit))
+        .route("/api/v1/cockpit/settings", put(routes::put_cockpit_settings))
+        .route("/api/v1/cockpit/grounding", post(routes::post_cockpit_grounding))
+        .route("/api/v1/cockpit/prompt", post(routes::post_cockpit_prompt))
+        .route("/api/v1/chat/:id", delete(routes::delete_chat_message))
+        .route("/api/v1/chat/clear", post(routes::post_clear_chat))
+        .route(
+            "/api/v1/focus",
+            get(routes::get_focus_pins).post(routes::post_focus_pin),
+        )
+        .route("/api/v1/docs", get(routes::get_docs))
+        .route(
+            "/api/v1/docs/upload",
+            post(routes::post_upload_doc).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
         .fallback(assets::serve_spa)
         .with_state(state)
 }

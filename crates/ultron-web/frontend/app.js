@@ -1,16 +1,11 @@
 const state = {
-  tab: "understand",
-  status: null,
-  codebase: null,
-  vision: null,
-  steps: [],
-  integrations: null,
-  area: "all",
-  search: "",
+  cockpit: null,
+  diff: null,
+  grounding: null,
+  posture: "plan",
   selectedFile: null,
-  editingStepId: null,
-  reviewStepId: null,
-  reviewDiff: null,
+  filter: "",
+  busy: false,
   revision: null,
 };
 
@@ -23,21 +18,6 @@ function esc(v) {
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#39;");
-}
-
-function normStatus(s) {
-  return String(s || "").toLowerCase();
-}
-
-function statusMeta(s) {
-  const k = normStatus(s);
-  if (k === "draft") return ["Draft", "neutral"];
-  if (k === "approved") return ["Ready for AI", "ok"];
-  if (k === "running") return ["In progress", "warn"];
-  if (k === "gated") return ["Ready to review", "warn"];
-  if (k === "merged") return ["Accepted", "ok"];
-  if (k === "rolledback") return ["Discarded", "neutral"];
-  return [s || "Unknown", "neutral"];
 }
 
 function showToast(msg, isError = false) {
@@ -54,426 +34,413 @@ async function api(url, opts = {}) {
     ...opts,
   });
   const text = await res.text();
-  const data = text ? JSON.parse(text) : {};
+  let data = {};
+  if (text) {
+    try { data = JSON.parse(text); }
+    catch { data = { error: text }; }
+  }
   if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
   return data;
 }
 
-async function copyText(text, label) {
+async function withBusy(btn, fn) {
+  if (btn) btn.disabled = true;
+  state.busy = true;
   try {
-    await navigator.clipboard.writeText(text);
-    showToast(`${label} copied.`);
-  } catch {
-    showToast("Copy failed — select and copy manually.", true);
+    return await fn();
+  } catch (err) {
+    showToast(err.message || "Action failed", true);
+  } finally {
+    state.busy = false;
+    if (btn) btn.disabled = false;
   }
 }
 
-function switchTab(name) {
-  state.tab = name;
-  document.querySelectorAll(".tab").forEach((btn) => {
-    const active = btn.dataset.tab === name;
-    btn.classList.toggle("active", active);
-    btn.setAttribute("aria-selected", active ? "true" : "false");
+function parseMeta(raw) {
+  try { return JSON.parse(raw || "{}"); }
+  catch { return {}; }
+}
+
+function statusPill(status) {
+  const k = String(status || "").toLowerCase();
+  if (k === "draft") return ["Draft", "neutral"];
+  if (k === "approved") return ["Ready for AI", "ok"];
+  if (k === "running") return ["In progress", "warn"];
+  if (k === "gated") return ["Ready to review", "warn"];
+  if (k === "merged") return ["Accepted", "ok"];
+  if (k === "rolledback") return ["Discarded", "neutral"];
+  return [status || "Unknown", "neutral"];
+}
+
+function openDetailsKeys(container) {
+  return new Set(
+    Array.from(container.querySelectorAll("details[open][data-detail-key]"))
+      .map((d) => d.dataset.detailKey)
+  );
+}
+
+function restoreDetailsKeys(container, keys) {
+  if (!keys.size) return;
+  container.querySelectorAll("details[data-detail-key]").forEach((d) => {
+    if (keys.has(d.dataset.detailKey)) d.open = true;
   });
-  document.querySelectorAll(".tab-panel").forEach((p) => {
-    p.classList.toggle("active", p.id === `tab-${name}`);
-  });
-  if (name === "review") loadReviewDiff();
 }
 
 function renderTopbar() {
-  const st = state.status;
-  if (!st) return;
+  const c = state.cockpit;
+  if (!c) return;
+  const st = c.status || {};
   const parts = String(st.repo_root || "").split(/[\\/]/).filter(Boolean);
   $("repoName").textContent = parts[parts.length - 1] || "Repository";
   $("repoPath").textContent = st.repo_root || "";
 
   const lock = $("lockBadge");
-  if (state.vision?.dirty) {
+  if (c.vision?.dirty) {
     lock.textContent = "Rules changed outside app";
-    lock.className = "pill err";
-  } else if (state.vision?.locked) {
+    lock.className = "pill-btn err";
+  } else if (c.vision?.locked) {
     lock.textContent = "Rules locked";
-    lock.className = "pill ok";
+    lock.className = "pill-btn ok";
   } else {
     lock.textContent = "Rules unlocked";
-    lock.className = "pill warn";
+    lock.className = "pill-btn warn";
+  }
+
+  const ag = (c.integrations?.clients || []).find((x) => x.id === "antigravity");
+  const mcp = $("mcpBadge");
+  if (ag?.connected) {
+    mcp.textContent = c.api_ready ? "Antigravity MCP + API" : "Antigravity MCP live";
+    mcp.className = "pill ok";
+  } else {
+    mcp.textContent = "MCP not connected";
+    mcp.className = "pill warn";
   }
 
   const pct = Number(st.telemetry?.avg_compression_pct || 0);
   const badge = $("savingsBadge");
   if (st.telemetry?.total_events > 0 && pct > 0) {
-    badge.textContent = `${pct.toFixed(0)}% less AI context read`;
+    badge.textContent = `${pct.toFixed(0)}% focused`;
     badge.classList.remove("hidden");
   } else {
     badge.classList.add("hidden");
   }
-
-  $("planCount").textContent = String(state.steps.length);
-  $("planCount").classList.toggle("hidden", state.steps.length === 0);
-  const hasReview = state.steps.some((s) => ["running", "gated"].includes(normStatus(s.status)));
-  $("reviewDot").classList.toggle("hidden", !hasReview);
 }
 
-function renderUnderstand() {
-  const cb = state.codebase;
-  if (!cb) return;
-  $("statFiles").textContent = cb.total_files ?? 0;
-  $("statEdges").textContent = cb.total_edges ?? 0;
-  $("statHealth").textContent = `${Math.round(cb.health_score ?? 100)}%`;
-  const protCount = (cb.files || []).filter((f) => f.is_protected).length;
-  $("statProtected").textContent = protCount;
-
-  const warnBox = $("warningsBox");
-  if ((cb.warnings || []).length === 0) {
-    warnBox.classList.add("hidden");
-    warnBox.innerHTML = "";
-  } else {
-    warnBox.classList.remove("hidden");
-    warnBox.innerHTML = `<strong>Heads up</strong>` + cb.warnings.map((w) => `
-      <div>
-        <div><strong>${esc(w.title)}:</strong> ${esc(w.explanation)}</div>
-        <div class="chip-row">${(w.files || []).map((f) =>
-          `<button type="button" class="chip" data-pick-file="${esc(f)}">${esc(f)}</button>`
-        ).join("")}</div>
-      </div>`).join("");
-  }
-
-  const areas = [{ name: "all", file_count: (cb.files || []).length }, ...(cb.areas || [])];
-  $("areaPills").innerHTML = areas.map((a) => `
-    <button type="button" class="chip ${state.area === a.name ? "active" : ""}" data-area="${esc(a.name)}">
-      ${esc(a.name === "all" ? "All files" : a.name)} (${a.file_count})
-    </button>`).join("");
-
-  const q = state.search.trim().toLowerCase();
-  const visible = (cb.files || []).filter((f) => {
-    if (state.area !== "all" && f.area !== state.area) return false;
-    if (!q) return true;
-    return f.path.toLowerCase().includes(q) ||
-      (f.symbols || []).some((s) => s.toLowerCase().includes(q));
+function renderPostureUI() {
+  document.querySelectorAll("[data-posture]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.posture === state.posture);
   });
-
-  if (!state.selectedFile && visible.length > 0) state.selectedFile = visible[0].path;
-  const listEl = $("fileList");
-  listEl.innerHTML = visible.length === 0
-    ? `<p class="muted">No files match that filter.</p>`
-    : visible.map((f) => `
-      <button type="button" class="file-item ${state.selectedFile === f.path ? "selected" : ""}" data-pick-file="${esc(f.path)}">
-        <span class="file-path">${esc(f.path)}</span>
-        <span class="row">
-          ${f.caller_count > 0 ? `<span class="pill neutral">Used by ${f.caller_count}</span>` : ""}
-          ${f.is_protected ? `<span class="pill ok">Protected</span>` : ""}
-        </span>
-      </button>`).join("");
-
-  const sel = (cb.files || []).find((f) => f.path === state.selectedFile);
-  const det = $("fileDetail");
-  if (!sel) {
-    det.innerHTML = `<p class="muted">Select a file on the left to inspect its functions and connections.</p>`;
-    return;
-  }
-
-  const chipGroup = (items, emptyMsg) => items.length === 0
-    ? `<span class="muted small">${emptyMsg}</span>`
-    : items.map((p) => `<button type="button" class="chip" data-pick-file="${esc(p)}">${esc(p)}</button>`).join("");
-
-  det.innerHTML = `
-    <div class="stack">
-      <div class="row between">
-        <div>
-          <div class="file-path"><strong>${esc(sel.path)}</strong></div>
-          <div class="muted small">${esc(sel.language)} · ${sel.line_count} lines · Area: ${esc(sel.area)}</div>
-        </div>
-        <div class="row">
-          <button type="button" class="btn ${sel.is_protected ? "secondary" : "primary"}" id="detailProtectBtn" data-path="${esc(sel.path)}" data-next="${!sel.is_protected}">
-            ${sel.is_protected ? "Unprotect file" : "Protect file"}
-          </button>
-          <button type="button" class="btn secondary" id="planFromFileBtn" data-path="${esc(sel.path)}">Plan a change here</button>
-        </div>
-      </div>
-      ${sel.risk_note ? `<div class="warn-banner">${esc(sel.risk_note)}</div>` : ""}
-      <div>
-        <h3>What's inside</h3>
-        <div class="chip-row">${(sel.symbols || []).length === 0
-          ? `<span class="muted small">No top-level functions detected</span>`
-          : sel.symbols.map((s) => `<span class="pill neutral">${esc(s)}</span>`).join("")}</div>
-      </div>
-      <div><h3>Used by (${sel.caller_count})</h3><div class="chip-row">${chipGroup(sel.callers || [], "No internal callers found")}</div></div>
-      <div><h3>Depends on (${(sel.dependencies || []).length})</h3><div class="chip-row">${chipGroup(sel.dependencies || [], "No internal imports found")}</div></div>
-    </div>`;
+  const submit = $("sendPromptBtn");
+  if (state.posture === "challenge") submit.textContent = "Challenge idea";
+  else if (state.posture === "plan") submit.textContent = "Propose plan";
+  else submit.textContent = "Send steer / build";
 }
 
-function renderPlan() {
-  const el = $("stepsList");
-  if (state.steps.length === 0) {
-    el.innerHTML = `<p class="muted">No steps planned yet. Describe what you want to build above and click <strong>Propose plan</strong>.</p>`;
-    return;
-  }
-
-  el.innerHTML = state.steps.map((s) => {
-    const [label, cls] = statusMeta(s.status);
-    const kind = normStatus(s.status);
-    if (state.editingStepId === s.id && kind === "draft") {
-      return `
-        <form class="step-card" data-edit-form="${esc(s.id)}">
-          <label>Title</label>
-          <input name="title" value="${esc(s.title)}" required>
-          <label>What should change</label>
-          <input name="intent" value="${esc(s.intent)}">
-          <label>Allowed files (comma-separated)</label>
-          <input name="allowed" value="${esc((s.allowed_files || []).join(", "))}">
-          <label>Test command</label>
-          <input name="verify" value="${esc(s.verify_cmd || "")}">
-          <div class="row">
-            <button type="submit" class="btn primary small-btn">Save changes</button>
-            <button type="button" class="btn secondary small-btn" data-cancel-edit="1">Cancel</button>
-          </div>
-        </form>`;
-    }
-
-    let actions = "";
-    if (kind === "draft") {
-      actions = `
-        <button type="button" class="btn primary small-btn" data-approve-step="${esc(s.id)}">Approve step</button>
-        <button type="button" class="btn secondary small-btn" data-edit-step="${esc(s.id)}">Edit</button>
-        <button type="button" class="btn danger small-btn" data-delete-step="${esc(s.id)}">Remove</button>`;
-    } else if (kind === "approved") {
-      actions = `
-        <button type="button" class="btn primary small-btn" data-open-review="${esc(s.id)}">Open in Review</button>`;
-    } else if (kind === "running" || kind === "gated") {
-      actions = `<button type="button" class="btn primary small-btn" data-open-review="${esc(s.id)}">Open in Review</button>`;
-    }
-
-    return `
-      <div class="step-card">
+function renderThread() {
+  const c = state.cockpit;
+  const listEl = $("threadList");
+  if (!c) return;
+  const messages = c.chat || [];
+  if (messages.length === 0) {
+    listEl.innerHTML = `<div class="msg"><strong>Ready when you are</strong><div class="msg-body muted">Pin files in Focus Context or drop specs into the composer, check Grounding on the right, then run Challenge, Plan, or Build.</div></div>`;
+  } else {
+    const stepsById = Object.fromEntries((c.steps || []).map((s) => [s.id, s]));
+    listEl.innerHTML = messages.map((m) => {
+      const meta = parseMeta(m.metadata_json);
+      const stepCards = (meta.step_ids || []).map((sid) => {
+        const s = stepsById[sid];
+        if (!s) return "";
+        const [lbl, cls] = statusPill(s.status);
+        const kind = String(s.status || "").toLowerCase();
+        return `<div class="step-card">
+          <div class="row between"><strong>${esc(s.title)}</strong><span class="pill ${cls}">${esc(lbl)}</span></div>
+          <div class="chip-row">${(s.allowed_files || []).map((f) => `<span class="pill neutral">${esc(f)}</span>`).join("")}</div>
+          ${kind === "draft" ? `<div class="row">
+            <button type="button" class="btn primary small-btn" data-approve-step="${esc(s.id)}">Approve</button>
+            <button type="button" class="btn danger small-btn" data-delete-step="${esc(s.id)}">Remove</button>
+          </div>` : ""}
+        </div>`;
+      }).join("");
+      const badge = meta.read_only
+        ? `<span class="pill warn">Read-Only Challenge</span>`
+        : `<span class="pill neutral">${esc(m.posture)}</span>`;
+      return `<div class="msg ${m.role === "user" ? "user" : ""}">
         <div class="row between">
-          <strong>${esc(s.title)}</strong>
-          <span class="pill ${cls}">${esc(label)}</span>
+          <div class="row"><strong>${m.role === "user" ? "You" : "Ultron"}</strong>${badge}</div>
+          <button type="button" class="cut-btn" title="Cut turn from thread" data-cut-msg="${m.id}">×</button>
         </div>
-        <div class="muted">${esc(s.intent)}</div>
-        <div class="chip-row">
-          ${(s.allowed_files || []).map((f) => `<span class="pill neutral">${esc(f)}</span>`).join("")}
-          ${s.verify_cmd ? `<span class="pill ok">Check: ${esc(s.verify_cmd)}</span>` : ""}
-        </div>
-        ${actions ? `<div class="row">${actions}</div>` : ""}
+        <div class="msg-body">${esc(m.content)}</div>
+        ${stepCards ? `<div class="stack">${stepCards}</div>` : ""}
       </div>`;
-  }).join("");
+    }).join("");
+    listEl.scrollTop = listEl.scrollHeight;
+  }
 }
 
-function chooseDefaultReviewStep() {
-  if (state.reviewStepId && state.steps.some((s) => s.id === state.reviewStepId)) return;
-  const pri = state.steps.find((s) => ["gated", "running", "approved"].includes(normStatus(s.status)));
-  state.reviewStepId = pri ? pri.id : (state.steps[state.steps.length - 1]?.id || null);
-}
+function renderActiveStep() {
+  const c = state.cockpit;
+  const host = $("activeStepCard");
+  if (!c) return;
+  const openKeys = openDetailsKeys(host);
+  const steps = c.steps || [];
+  const active = steps.find((s) => ["gated", "running", "approved"].includes(String(s.status || "").toLowerCase()))
+    || [...steps].reverse().find((s) => String(s.status || "").toLowerCase() === "draft");
 
-function renderDiffText(diff) {
-  if (!diff || !diff.trim()) return `<p class="muted small">No file edits captured yet.</p>`;
-  const html = diff.split("\n").map((line) => {
-    const cls = line.startsWith("+") && !line.startsWith("+++") ? "diff-add"
-      : line.startsWith("-") && !line.startsWith("---") ? "diff-del" : "";
-    return cls ? `<span class="${cls}">${esc(line)}</span>` : esc(line);
-  }).join("\n");
-  return `<pre class="diff-box">${html}</pre>`;
-}
-
-function renderReview() {
-  chooseDefaultReviewStep();
-  const sel = $("reviewStepSelect");
-  sel.innerHTML = state.steps.length === 0
-    ? `<option value="">No steps yet</option>`
-    : state.steps.map((s) => `<option value="${esc(s.id)}" ${s.id === state.reviewStepId ? "selected" : ""}>${esc(s.title)} (${esc(statusMeta(s.status)[0])})</option>`).join("");
-
-  const step = state.steps.find((s) => s.id === state.reviewStepId);
-  const banner = $("reviewLockBanner");
-  const needsLock = step && ["approved", "running", "gated"].includes(normStatus(step.status)) && (!state.vision?.locked || state.vision?.dirty);
-  banner.classList.toggle("hidden", !needsLock);
-
-  const body = $("reviewBody");
-  if (!step) {
-    body.innerHTML = `<div class="stack"><p class="muted">No step ready for review yet. Start by creating or approving a step in Plan.</p><div><button type="button" class="btn primary" id="goPlanBtn">Go to Plan</button></div></div>`;
+  if (!active) {
+    host.innerHTML = "";
     return;
   }
-
-  const kind = normStatus(step.status);
-  const diffData = state.reviewDiff && state.reviewDiff.step_id === step.id ? state.reviewDiff : null;
-  const runners = (state.status?.runners || []).filter((r) => r.name !== "packet" && r.allow_auto_edit);
-  const hasConnectedClient = (state.integrations?.clients || []).some((c) => c.connected);
-  let actionBar = "";
-
-  if (kind === "approved") {
-    const runnerSel = runners.length > 0
-      ? `<select id="runnerPick">${runners.map((r) => `<option value="${esc(r.name)}">${esc(r.name)}</option>`).join("")}</select><button type="button" class="btn primary" data-run-step="${esc(step.id)}">Run step</button>`
-      : "";
-    const fallbackCopy = hasConnectedClient ? "" : `<button type="button" class="btn primary" id="copyAgentPromptBtn">Copy prompt for AI</button>`;
-    actionBar = `${runnerSel}${fallbackCopy}`;
+  const kind = String(active.status || "").toLowerCase();
+  const [lbl, cls] = statusPill(active.status);
+  const diff = state.diff && state.diff.step_id === active.id ? state.diff : null;
+  const runners = (c.status?.runners || []).filter((r) => r.name !== "packet" && r.allow_auto_edit);
+  let actions = "";
+  if (kind === "draft") {
+    actions = `<button type="button" class="btn primary small-btn" data-approve-step="${esc(active.id)}">Approve</button>
+      <button type="button" class="btn danger small-btn" data-delete-step="${esc(active.id)}">Remove</button>`;
+  } else if (kind === "approved") {
+    actions = runners.length > 0
+      ? `<select id="runnerPick">${runners.map((r) => `<option value="${esc(r.name)}">${esc(r.name)}</option>`).join("")}</select>
+         <button type="button" class="btn primary small-btn" data-run-step="${esc(active.id)}">Run step</button>`
+      : `<button type="button" class="btn secondary small-btn" id="copyPromptBtn">Copy prompt</button>`;
   } else if (kind === "running") {
-    actionBar = `
-      <button type="button" class="btn primary" data-check-step="${esc(step.id)}">Check changes</button>
-      <button type="button" class="btn secondary" data-cancel-step="${esc(step.id)}">Cancel run</button>
-      <button type="button" class="btn danger" data-discard-step="${esc(step.id)}">Discard changes</button>`;
+    const canRerun = Boolean(active.human_feedback) && !active.runner_pid && runners.length > 0;
+    actions = `${canRerun ? `<button type="button" class="btn primary small-btn" data-run-step="${esc(active.id)}">Re-run step</button>` : ""}
+      <button type="button" class="btn primary small-btn" data-check-step="${esc(active.id)}">Check changes</button>
+      <button type="button" class="btn secondary small-btn" data-cancel-step="${esc(active.id)}">Cancel run</button>
+      <button type="button" class="btn danger small-btn" data-discard-step="${esc(active.id)}">Discard</button>`;
   } else if (kind === "gated") {
-    const passed = Boolean(step.last_gate?.passed);
-    actionBar = `
-      <button type="button" class="btn primary" data-accept-step="${esc(step.id)}" ${passed ? "" : "disabled"}>Accept changes</button>
-      <button type="button" class="btn secondary" data-check-step="${esc(step.id)}">Check again</button>
-      <button type="button" class="btn danger" data-discard-step="${esc(step.id)}">Discard changes</button>`;
+    const passed = Boolean(active.last_gate?.passed);
+    actions = `<button type="button" class="btn primary small-btn" data-accept-step="${esc(active.id)}" ${passed ? "" : "disabled"}>Accept changes</button>
+      <button type="button" class="btn secondary small-btn" data-check-step="${esc(active.id)}">Check again</button>
+      <button type="button" class="btn danger small-btn" data-discard-step="${esc(active.id)}">Discard</button>`;
   }
 
-  const liveBanner = kind === "approved" && hasConnectedClient
-    ? `<div class="step-card"><strong>Ready for your connected AI assistant</strong><div class="muted small">Your assistant can pick up this step directly through Ultron — no copy-paste needed. This view refreshes live as it works.</div></div>`
-    : "";
-  const summaryHtml = step.agent_summary
-    ? `<div class="step-card"><strong>AI summary</strong><div>${esc(step.agent_summary)}</div></div>`
-    : "";
-  const feedbackNotice = step.human_feedback
-    ? `<div class="warn-banner"><strong>Requested changes sent to AI:</strong> ${esc(step.human_feedback)}</div>`
-    : "";
-  const feedbackFormHtml = (kind === "gated" || kind === "running") ? `
-    <form class="row" data-feedback-form="${esc(step.id)}">
-      <input name="feedback" type="text" placeholder="Ask AI to adjust something (sent directly through Ultron)..." required>
-      <button type="submit" class="btn secondary small-btn">Request changes</button>
-    </form>` : "";
+  const abs = diff?.abstraction;
+  const absCls = abs?.level === "tight" ? "ok" : abs?.level === "layered" ? "warn" : "err";
+  const absHtml = abs ? `<div class="step-card">
+    <div class="row between"><strong>Code Abstraction</strong><span class="pill ${absCls}">${esc(abs.label)}</span></div>
+    <div class="small">${esc(abs.summary)}</div>
+    ${abs.flatten_prompt ? `<div><button type="button" class="btn secondary small-btn" data-flatten-step="${esc(active.id)}">Flatten / Keep Concrete</button></div>` : ""}
+  </div>` : "";
 
-  const checks = diffData?.plain_checks || [];
-  const checksHtml = checks.length === 0 ? "" : `
-    <div>
-      <h3>Safety checks</h3>
-      <div class="stack">${checks.map((c) => `
-        <div class="check-row ${c.passed ? "pass" : "fail"}">
-          <strong>${c.passed ? "✓" : "✕"}</strong>
-          <div><div><strong>${esc(c.label)}</strong></div><div class="small muted">${esc(c.detail)}</div></div>
-        </div>`).join("")}</div>
-    </div>`;
+  const checksHtml = (diff?.plain_checks || []).map((ck) => `
+    <div class="check-row ${ck.passed ? "pass" : "fail"}">
+      <strong>${ck.passed ? "✓" : "✕"}</strong>
+      <div><div><strong>${esc(ck.label)}</strong></div><div class="small muted">${esc(ck.detail)}</div></div>
+    </div>`).join("");
 
-  const changes = diffData?.change_summary || [];
-  const changesHtml = changes.length === 0 ? "" : `
-    <div>
-      <h3>What changed</h3>
-      <div class="stack">${changes.map((c) => `
-        <div class="step-card">
-          <div class="row between"><span class="file-path"><strong>${esc(c.path)}</strong></span><span class="pill neutral">+${c.lines_added} / -${c.lines_removed}</span></div>
-          <div>${esc(c.headline)}</div>
-        </div>`).join("")}</div>
-    </div>`;
+  const changesHtml = (diff?.change_summary || []).map((ch) =>
+    `<div class="small"><span class="mono"><strong>${esc(ch.path)}</strong></span> (+${ch.lines_added}/-${ch.lines_removed}): ${esc(ch.headline)}</div>`
+  ).join("");
 
-  const promptHtml = diffData?.agent_prompt ? `
-    <details>
-      <summary>Manual prompt fallback (for unconnected chat tools)</summary>
-      <div class="stack drawer-body">
-        <div class="row between"><span class="muted small">Only needed if your assistant isn't connected via MCP.</span><button type="button" class="btn secondary small-btn" id="copyPromptInlineBtn">Copy prompt</button></div>
-        <pre class="code-box">${esc(diffData.agent_prompt)}</pre>
-      </div>
-    </details>` : "";
+  const diffHtml = diff?.diff ? diff.diff.split("\n").map((line) => {
+    const cName = line.startsWith("+") && !line.startsWith("+++") ? "diff-add"
+      : line.startsWith("-") && !line.startsWith("---") ? "diff-del" : "";
+    return cName ? `<span class="${cName}">${esc(line)}</span>` : esc(line);
+  }).join("\n") : "";
 
-  body.innerHTML = `
+  host.innerHTML = `<div class="step-card">
     <div class="row between">
-      <div><strong>${esc(step.title)}</strong> <span class="pill ${statusMeta(step.status)[1]}">${esc(statusMeta(step.status)[0])}</span></div>
-      <div class="row">${actionBar}</div>
+      <div><strong>${esc(active.title)}</strong> <span class="pill ${cls}">${esc(lbl)}</span></div>
+      <div class="row">${actions}</div>
     </div>
-    <p class="muted">${esc(step.intent)}</p>
-    ${liveBanner}
-    ${feedbackNotice}
-    ${summaryHtml}
-    ${checksHtml}
-    ${feedbackFormHtml}
-    ${changesHtml}
-    <details><summary>Inspect code diff</summary>${renderDiffText(diffData?.diff || "")}</details>
-    ${promptHtml}`;
+    ${active.human_feedback ? `<div class="warn-banner"><strong>Steer sent:</strong> ${esc(active.human_feedback)}</div>` : ""}
+    ${active.agent_summary ? `<div class="small muted"><strong>AI:</strong> ${esc(active.agent_summary)}</div>` : ""}
+    ${absHtml}
+    ${checksHtml ? `<div class="stack">${checksHtml}</div>` : ""}
+    ${changesHtml ? `<div class="stack">${changesHtml}</div>` : ""}
+    ${diffHtml ? `<details data-detail-key="active-diff"><summary class="small muted">Inspect code diff</summary><pre class="diff-box">${diffHtml}</pre></details>` : ""}
+    ${diff?.agent_prompt ? `<details data-detail-key="active-prompt"><summary class="small muted">Manual prompt fallback</summary><pre class="code-box">${esc(diff.agent_prompt)}</pre></details>` : ""}
+  </div>`;
+  restoreDetailsKeys(host, openKeys);
 }
 
-function renderRules() {
-  const v = state.vision;
+function renderRail() {
+  const c = state.cockpit;
+  if (!c) return;
+  $("strictGateToggle").checked = Boolean(c.settings?.strict_gate);
+
+  const g = state.grounding;
+  const gPill = $("groundingPill");
+  const absDiff = state.diff?.abstraction;
+  const gBox = $("groundingBox");
+  if (g) {
+    const gCls = g.level === "concrete" ? "ok" : g.level === "needs_focus" ? "warn" : "err";
+    gPill.textContent = `${g.label} (${g.score}/100)`;
+    gPill.className = `pill ${gCls}`;
+    const sugg = (g.suggested_files || []).map((f) =>
+      `<button type="button" class="chip" data-pin-file="${esc(f)}">+ Pin ${esc(f)}</button>`
+    ).join("");
+    gBox.innerHTML = `<div class="stack">
+      <div>${esc(g.recommendation)}</div>
+      <div class="muted">${(g.reasons || []).map(esc).join(" · ")}</div>
+      ${sugg ? `<div class="chip-row">${sugg}</div>` : ""}
+    </div>`;
+  } else if (absDiff) {
+    const aCls = absDiff.level === "tight" ? "ok" : absDiff.level === "layered" ? "warn" : "err";
+    gPill.textContent = `Diff: ${absDiff.label}`;
+    gPill.className = `pill ${aCls}`;
+    gBox.innerHTML = `<div>${esc(absDiff.summary)}</div>`;
+  } else {
+    gPill.textContent = "Waiting";
+    gPill.className = "pill neutral";
+    gBox.innerHTML = `<span class="muted">Type a goal or pin files to measure concreteness and blast radius.</span>`;
+  }
+
+  const pins = c.focus_pins || [];
+  $("focusCount").textContent = `${pins.length} pinned`;
+  $("pinnedChips").innerHTML = pins.length === 0
+    ? `<span class="muted small">No files pinned — click below or type @file.</span>`
+    : pins.map((p) => `<span class="chip active">${esc(p.path)} <button type="button" class="rm" data-unpin="${esc(p.path)}" data-pin-kind="${esc(p.kind)}">×</button></span>`).join("");
+
+  const pinSet = new Set(pins.map((p) => p.path));
+  const files = c.codebase?.files || [];
+  const q = state.filter.trim().toLowerCase();
+  const visible = files.filter((f) => !q || f.path.toLowerCase().includes(q)
+    || (f.symbols || []).some((s) => s.toLowerCase().includes(q)));
+  if (!state.selectedFile && visible.length) state.selectedFile = visible[0].path;
+  $("repoFilesList").innerHTML = visible.length === 0
+    ? `<span class="muted small">No matching files.</span>`
+    : visible.slice(0, 60).map((f) => {
+      const isPin = pinSet.has(f.path);
+      return `<div class="file-item ${state.selectedFile === f.path ? "selected" : ""}">
+        <button type="button" class="cut-btn mono" style="text-align:left;flex:1" data-inspect="${esc(f.path)}">${esc(f.path)}</button>
+        <div class="row">
+          ${f.caller_count > 0 ? `<span class="pill neutral">${f.caller_count}c</span>` : ""}
+          ${f.is_protected ? `<span class="pill ok">Prot</span>` : ""}
+          <button type="button" class="btn small-btn ${isPin ? "primary" : "secondary"}" data-toggle-pin="${esc(f.path)}" data-next-pin="${!isPin}">${isPin ? "Pinned" : "Pin"}</button>
+        </div>
+      </div>`;
+    }).join("");
+
+  const docs = c.docs || [];
+  $("docsList").innerHTML = docs.length === 0
+    ? `<span class="muted">No local docs yet. Drop files into the prompt composer.</span>`
+    : docs.map((d) => `<div class="row between">
+      <span class="mono">${esc(d.doc_path)}</span>
+      <span class="pill ${d.status === "ok" ? "ok" : "warn"}">${esc(d.status)} · ${d.md_tokens}t</span>
+    </div>`).join("");
+
+  const hp = Math.round(c.codebase?.health_score ?? 100);
+  const hEl = $("healthStat");
+  hEl.textContent = `${hp}% health`;
+  hEl.className = `pill ${hp >= 80 ? "ok" : hp >= 55 ? "warn" : "err"}`;
+
+  const warns = c.codebase?.warnings || [];
+  $("warningsList").innerHTML = warns.slice(0, 4).map((w) =>
+    `<div class="warn-banner"><strong>${esc(w.title)}:</strong> ${esc(w.explanation)}</div>`
+  ).join("");
+
+  const sel = files.find((f) => f.path === state.selectedFile);
+  $("inspectBox").innerHTML = !sel
+    ? `<span class="muted">Select a file above to see callers, dependencies, and Protect toggle.</span>`
+    : `<div class="row between">
+        <strong class="mono">${esc(sel.path)}</strong>
+        <button type="button" class="btn secondary small-btn" data-protect-file="${esc(sel.path)}" data-next="${!sel.is_protected}">${sel.is_protected ? "Unprotect" : "Protect"}</button>
+      </div>
+      <div>Used by (${sel.caller_count}): ${esc((sel.callers || []).join(", ") || "none")}</div>
+      <div>Depends on (${(sel.dependencies || []).length}): ${esc((sel.dependencies || []).join(", ") || "none")}</div>`;
+}
+
+function renderRulesModal() {
+  const c = state.cockpit;
+  if (!c) return;
+  const v = c.vision;
   if (v) {
     $("vSummary").value = v.summary || "";
     $("vGoals").value = (v.goals || []).join("\n");
     $("vNonGoals").value = (v.non_goals || []).join("\n");
     $("toggleLockBtn").textContent = v.locked ? "Unlock rules" : "Lock rules";
-
     const prot = [];
     const forbid = [];
     (v.rules || []).forEach((r, idx) => {
       if (r.ProtectedPath) prot.push({ idx, path: r.ProtectedPath });
       if (r.ForbidImport) forbid.push({ idx, ...r.ForbidImport });
     });
-
-    $("protectedChips").innerHTML = prot.length === 0
-      ? `<span class="muted small">No protected files yet.</span>`
-      : prot.map((p) => `<span class="chip">${esc(p.path)} <button type="button" class="rm" aria-label="Remove" data-rm-rule="${p.idx}">×</button></span>`).join("");
-
-    $("forbidChips").innerHTML = forbid.length === 0
-      ? `<span class="muted small">No blocked imports yet.</span>`
-      : forbid.map((f) => `<span class="chip">${esc(f.from)} → ${esc(f.to)} <button type="button" class="rm" aria-label="Remove" data-rm-rule="${f.idx}">×</button></span>`).join("");
+    $("protectedChips").innerHTML = prot.map((p) =>
+      `<span class="chip">${esc(p.path)} <button type="button" class="rm" data-rm-rule="${p.idx}">×</button></span>`
+    ).join("") || `<span class="muted small">None</span>`;
+    $("forbidChips").innerHTML = forbid.map((f) =>
+      `<span class="chip">${esc(f.from)} → ${esc(f.to)} <button type="button" class="rm" data-rm-rule="${f.idx}">×</button></span>`
+    ).join("") || `<span class="muted small">None</span>`;
   }
-
-  const intl = state.integrations;
+  const intl = c.integrations;
   if (intl) {
-    $("clientsList").innerHTML = (intl.clients || []).map((c) => `
+    $("clientsList").innerHTML = (intl.clients || []).map((cl) => `
       <div class="row between">
-        <div>
-          <strong>${esc(c.label)}</strong>
-          <span class="pill neutral">${c.global ? "Global" : "Project"}</span>
-          <span class="muted small">${esc(c.config_path)}</span>
-        </div>
-        <button type="button" class="btn ${c.connected ? "secondary" : "primary"} small-btn" data-connect-client="${esc(c.id)}" data-global="${c.global ? "true" : "false"}">
-          ${c.connected ? "Reconnect" : "Connect"}
+        <span><strong>${esc(cl.label)}</strong></span>
+        <button type="button" class="btn ${cl.connected ? "secondary" : "primary"} small-btn" data-connect="${esc(cl.id)}" data-global="${cl.global}">
+          ${cl.connected ? "Reconnect" : "Connect"}
         </button>
       </div>`).join("");
-
-    const hookInstalled = intl.hook_status === "installed";
-    $("hookStatusText").textContent = hookInstalled
-      ? "Active — commits outside approved steps are blocked."
-      : intl.hook_status === "foreign_hook"
-        ? "A custom pre-commit hook already exists."
-        : "Off — enable to verify staged commits automatically.";
-    $("toggleHookBtn").textContent = hookInstalled ? "Disable commit check" : "Enable commit check";
-    $("toggleHookBtn").dataset.enabled = String(!hookInstalled);
-    $("genericSnippet").textContent = intl.generic_snippet || "";
+    const on = intl.hook_status === "installed";
+    $("hookStatusText").textContent = on ? "Git commit hook active" : "Git commit hook off";
+    $("toggleHookBtn").textContent = on ? "Disable hook" : "Enable hook";
+    $("toggleHookBtn").dataset.enabled = String(!on);
     $("starterPromptBox").textContent = intl.starter_prompt || "";
+    $("genericSnippet").textContent = intl.generic_snippet || "";
   }
-}
-
-async function loadReviewDiff() {
-  chooseDefaultReviewStep();
-  if (!state.reviewStepId) {
-    state.reviewDiff = null;
-    renderReview();
-    return;
-  }
-  try {
-    state.reviewDiff = await api(`/api/v1/steps/${encodeURIComponent(state.reviewStepId)}/diff`);
-  } catch (e) {
-    showToast(e.message, true);
-  }
-  renderReview();
 }
 
 async function refreshAll() {
-  const [status, codebase, vision, steps, integrations] = await Promise.all([
-    api("/api/v1/status"),
-    api("/api/v1/codebase"),
-    api("/api/v1/vision").catch(() => null),
-    api("/api/v1/steps"),
-    api("/api/v1/integrations").catch(() => null),
-  ]);
-  state.status = status;
-  state.revision = status.revision || null;
-  state.codebase = codebase;
-  state.vision = vision;
-  state.steps = steps;
-  state.integrations = integrations;
+  const data = await api("/api/v1/cockpit");
+  state.cockpit = data;
+  state.revision = data.status?.revision || null;
+  if (data.settings?.posture) state.posture = data.settings.posture;
+
+  const active = (data.steps || []).find((s) =>
+    ["gated", "running", "approved"].includes(String(s.status || "").toLowerCase())
+  );
+  state.diff = active
+    ? await api(`/api/v1/steps/${encodeURIComponent(active.id)}/diff`).catch(() => null)
+    : null;
+
   renderTopbar();
-  renderUnderstand();
-  renderPlan();
-  renderRules();
-  await loadReviewDiff();
+  renderPostureUI();
+  renderThread();
+  renderActiveStep();
+  renderRail();
+  renderRulesModal();
 }
 
-async function saveRulesDoc(mutator, msg) {
-  const v = state.vision;
+let groundTimer = null;
+function scheduleGrounding() {
+  clearTimeout(groundTimer);
+  groundTimer = setTimeout(async () => {
+    try {
+      state.grounding = await api("/api/v1/cockpit/grounding", {
+        method: "POST",
+        body: JSON.stringify({ goal: $("promptInput").value }),
+      });
+      renderRail();
+    } catch {}
+  }, 240);
+}
+
+async function uploadFiles(fileList) {
+  for (const file of Array.from(fileList || [])) {
+    const buf = await file.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    let b64 = "";
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      b64 += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    }
+    await api("/api/v1/docs/upload", {
+      method: "POST",
+      body: JSON.stringify({ filename: file.name, content_base64: btoa(b64) }),
+    });
+    showToast(`Embedded ${file.name} into .ultron/docs/`);
+  }
+  await refreshAll();
+}
+
+async function saveVisionDoc(mutator, msg) {
+  const v = state.cockpit?.vision;
   if (!v) return;
   const next = JSON.parse(JSON.stringify(v));
   mutator(next);
-  state.vision = await api("/api/v1/vision", {
+  await api("/api/v1/vision", {
     method: "PUT",
     body: JSON.stringify({
       summary: next.summary,
@@ -489,201 +456,179 @@ async function saveRulesDoc(mutator, msg) {
   showToast(msg);
 }
 
-document.querySelectorAll(".tab").forEach((btn) => {
-  btn.addEventListener("click", () => switchTab(btn.dataset.tab));
-});
-$("refreshMapBtn").addEventListener("click", () => refreshAll().then(() => showToast("Codebase map updated.")));
-$("fileSearch").addEventListener("input", (e) => { state.search = e.target.value; renderUnderstand(); });
-$("reviewStepSelect").addEventListener("change", (e) => { state.reviewStepId = e.target.value || null; loadReviewDiff(); });
-$("reviewLockBtn").addEventListener("click", async () => {
-  try { await api("/api/v1/vision/lock", { method: "POST" }); await refreshAll(); showToast("Project rules locked."); }
-  catch (e) { showToast(e.message, true); }
-});
-$("toggleLockBtn").addEventListener("click", async () => {
-  try {
-    const ep = state.vision?.locked ? "/api/v1/vision/unlock" : "/api/v1/vision/lock";
-    await api(ep, { method: "POST" });
+$("promptForm").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const message = $("promptInput").value.trim();
+  if (!message) return showToast("Enter a prompt first.", true);
+  withBusy($("sendPromptBtn"), async () => {
+    const out = await api("/api/v1/cockpit/prompt", {
+      method: "POST",
+      body: JSON.stringify({ message, posture: state.posture }),
+    });
+    $("promptInput").value = "";
+    state.grounding = out.grounding || null;
     await refreshAll();
-    showToast(state.vision?.locked ? "Rules locked." : "Rules unlocked for editing.");
-  } catch (e) { showToast(e.message, true); }
+  });
 });
-$("saveVisionBtn").addEventListener("click", async () => {
-  try {
-    await saveRulesDoc((d) => {
-      d.summary = $("vSummary").value.trim();
-      d.goals = $("vGoals").value.split("\n").map((s) => s.trim()).filter(Boolean);
-      d.non_goals = $("vNonGoals").value.split("\n").map((s) => s.trim()).filter(Boolean);
-    }, "Project rules saved.");
-  } catch (e) { showToast(e.message, true); }
+
+$("promptInput").addEventListener("input", () => {
+  scheduleGrounding();
+  const val = $("promptInput").value;
+  const match = val.match(/@([^\s@]*)$/);
+  const picker = $("atPicker");
+  const files = state.cockpit?.codebase?.files || [];
+  if (!match || !files.length) return picker.classList.add("hidden");
+  const q = match[1].toLowerCase();
+  const hits = files.filter((f) => f.path.toLowerCase().includes(q)).slice(0, 8);
+  if (!hits.length) return picker.classList.add("hidden");
+  picker.innerHTML = hits.map((f) =>
+    `<button type="button" class="at-item mono" data-at-pick="${esc(f.path)}">@${esc(f.path)}</button>`
+  ).join("");
+  picker.classList.remove("hidden");
 });
-$("addProtectBtn").addEventListener("click", async () => {
+
+$("fileFilterInput").addEventListener("input", (e) => { state.filter = e.target.value; renderRail(); });
+$("strictGateToggle").addEventListener("change", (e) => withBusy(null, async () => {
+  await api("/api/v1/cockpit/settings", {
+    method: "PUT",
+    body: JSON.stringify({ posture: state.posture, strict_gate: e.target.checked }),
+  });
+  await refreshAll();
+  showToast(e.target.checked ? "Strict Gate enabled." : "Strict Gate set to advisory.");
+}));
+
+$("openRulesBtn").addEventListener("click", () => $("rulesModal").showModal());
+$("closeRulesBtn").addEventListener("click", () => $("rulesModal").close());
+$("attachDocBtn").addEventListener("click", () => $("docFileInput").click());
+$("docFileInput").addEventListener("change", (e) => withBusy($("attachDocBtn"), () => uploadFiles(e.target.files)));
+$("clearChatBtn").addEventListener("click", () => withBusy($("clearChatBtn"), async () => {
+  await api("/api/v1/chat/clear", { method: "POST" });
+  await refreshAll();
+  showToast("Cleared thread for a fresh start.");
+}));
+
+const composer = $("promptForm");
+composer.addEventListener("dragover", (e) => { e.preventDefault(); composer.classList.add("drag-over"); });
+composer.addEventListener("dragleave", () => composer.classList.remove("drag-over"));
+composer.addEventListener("drop", (e) => {
+  e.preventDefault();
+  composer.classList.remove("drag-over");
+  withBusy($("attachDocBtn"), () => uploadFiles(e.dataTransfer?.files));
+});
+
+$("saveVisionBtn").addEventListener("click", () => withBusy($("saveVisionBtn"), () => saveVisionDoc((d) => {
+  d.summary = $("vSummary").value.trim();
+  d.goals = $("vGoals").value.split("\n").map((s) => s.trim()).filter(Boolean);
+  d.non_goals = $("vNonGoals").value.split("\n").map((s) => s.trim()).filter(Boolean);
+}, "Rules saved.")));
+$("addProtectBtn").addEventListener("click", () => withBusy($("addProtectBtn"), async () => {
   const path = $("protectPathInput").value.trim();
   if (!path) return;
-  try {
-    await api("/api/v1/rules/protect", { method: "POST", body: JSON.stringify({ path, protected: true }) });
-    $("protectPathInput").value = "";
-    await refreshAll();
-    showToast(`Protected ${path}.`);
-  } catch (e) { showToast(e.message, true); }
-});
-$("addForbidBtn").addEventListener("click", async () => {
+  await api("/api/v1/rules/protect", { method: "POST", body: JSON.stringify({ path, protected: true }) });
+  $("protectPathInput").value = "";
+  await refreshAll();
+  showToast(`Protected ${path}.`);
+}));
+$("addForbidBtn").addEventListener("click", () => withBusy($("addForbidBtn"), async () => {
   const from = $("forbidFromInput").value.trim();
   const to = $("forbidToInput").value.trim();
   if (!from || !to) return;
-  try {
-    await saveRulesDoc((d) => {
-      d.rules.push({ ForbidImport: { from, to } });
-    }, "Added blocked connection rule.");
-    $("forbidFromInput").value = "";
-    $("forbidToInput").value = "";
-  } catch (e) { showToast(e.message, true); }
-});
-$("toggleHookBtn").addEventListener("click", async (e) => {
+  await saveVisionDoc((d) => { d.rules.push({ ForbidImport: { from, to } }); }, "Added blocked import.");
+  $("forbidFromInput").value = "";
+  $("forbidToInput").value = "";
+}));
+$("toggleHookBtn").addEventListener("click", (e) => withBusy(e.currentTarget, async () => {
   const enabled = e.currentTarget.dataset.enabled === "true";
-  try { await api("/api/v1/hook", { method: "POST", body: JSON.stringify({ enabled }) }); await refreshAll(); showToast(enabled ? "Commit safety check enabled." : "Commit safety check disabled."); }
-  catch (err) { showToast(err.message, true); }
-});
-$("copyStarterBtn").addEventListener("click", () => copyText(state.integrations?.starter_prompt || "", "Starter prompt"));
+  await api("/api/v1/hook", { method: "POST", body: JSON.stringify({ enabled }) });
+  await refreshAll();
+}));
 
-$("proposeForm").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  const goal = $("goalInput").value.trim();
-  if (!goal) return showToast("Describe what you want to build or fix first.", true);
-  try {
-    const res = await api("/api/v1/plan/propose", { method: "POST", body: JSON.stringify({ goal }) });
-    $("goalInput").value = "";
-    await refreshAll();
-    showToast(`Proposed ${(res.steps || []).length} draft step(s).`);
-  } catch (err) { showToast(err.message, true); }
-});
-
-$("manualStepForm").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  const title = $("mTitle").value.trim();
-  if (!title) return showToast("Step title is required.", true);
-  try {
-    await api("/api/v1/steps", {
-      method: "POST",
-      body: JSON.stringify({
-        title,
-        intent: $("mIntent").value.trim() || title,
-        allowed_files: $("mAllow").value.split(",").map((s) => s.trim()).filter(Boolean),
-        verify_cmd: $("mVerify").value.trim() || null,
-      }),
-    });
-    e.target.reset();
-    await refreshAll();
-    showToast("Draft step added.");
-  } catch (err) { showToast(err.message, true); }
-});
-
-document.addEventListener("submit", async (e) => {
-  const feedbackId = e.target.dataset.feedbackForm;
-  if (feedbackId) {
-    e.preventDefault();
-    const feedback = String(new FormData(e.target).get("feedback") || "").trim();
-    if (!feedback) return;
-    try {
-      await api(`/api/v1/steps/${encodeURIComponent(feedbackId)}/feedback`, {
-        method: "POST",
-        body: JSON.stringify({ feedback }),
-      });
-      await refreshAll();
-      showToast("Feedback saved — your AI assistant will receive it on its next Ultron check.");
-    } catch (err) { showToast(err.message, true); }
-    return;
-  }
-
-  const id = e.target.dataset.editForm;
-  if (!id) return;
-  e.preventDefault();
-  const fd = new FormData(e.target);
-  try {
-    await api(`/api/v1/steps/${encodeURIComponent(id)}`, {
+document.addEventListener("click", (e) => {
+  const b = e.target.closest("button");
+  if (!b) return;
+  if (b.dataset.posture) {
+    state.posture = b.dataset.posture;
+    renderPostureUI();
+    api("/api/v1/cockpit/settings", {
       method: "PUT",
-      body: JSON.stringify({
-        title: String(fd.get("title") || "").trim(),
-        intent: String(fd.get("intent") || "").trim(),
-        allowed_files: String(fd.get("allowed") || "").split(",").map((s) => s.trim()).filter(Boolean),
-        forbidden_files: state.steps.find((s) => s.id === id)?.forbidden_files || [],
-        verify_cmd: String(fd.get("verify") || "").trim() || null,
-      }),
+      body: JSON.stringify({ posture: state.posture, strict_gate: Boolean(state.cockpit?.settings?.strict_gate) }),
+    }).catch(() => {});
+  } else if (b.dataset.inspect) {
+    state.selectedFile = b.dataset.inspect;
+    renderRail();
+  } else if (b.dataset.atPick) {
+    const inp = $("promptInput");
+    inp.value = inp.value.replace(/@[^\s@]*$/, `@${b.dataset.atPick} `);
+    $("atPicker").classList.add("hidden");
+    api("/api/v1/focus", { method: "POST", body: JSON.stringify({ path: b.dataset.atPick, kind: "file", pinned: true }) })
+      .then(() => { refreshAll(); scheduleGrounding(); }).catch((err) => showToast(err.message, true));
+  } else if (b.dataset.pinFile) {
+    withBusy(b, async () => {
+      await api("/api/v1/focus", { method: "POST", body: JSON.stringify({ path: b.dataset.pinFile, kind: "file", pinned: true }) });
+      await refreshAll(); scheduleGrounding();
     });
-    state.editingStepId = null;
-    await refreshAll();
-    showToast("Step updated.");
-  } catch (err) { showToast(err.message, true); }
-});
-
-document.addEventListener("click", async (e) => {
-  const t = e.target.closest("button");
-  if (!t) return;
-  try {
-    if (t.dataset.area) { state.area = t.dataset.area; renderUnderstand(); }
-    else if (t.dataset.pickFile) { state.selectedFile = t.dataset.pickFile; renderUnderstand(); }
-    else if (t.id === "detailProtectBtn") {
-      await api("/api/v1/rules/protect", { method: "POST", body: JSON.stringify({ path: t.dataset.path, protected: t.dataset.next === "true" }) });
+  } else if (b.dataset.togglePin) {
+    withBusy(b, async () => {
+      await api("/api/v1/focus", { method: "POST", body: JSON.stringify({ path: b.dataset.togglePin, kind: "file", pinned: b.dataset.nextPin === "true" }) });
+      await refreshAll(); scheduleGrounding();
+    });
+  } else if (b.dataset.unpin) {
+    withBusy(b, async () => {
+      await api("/api/v1/focus", { method: "POST", body: JSON.stringify({ path: b.dataset.unpin, kind: b.dataset.pinKind || "file", pinned: false }) });
+      await refreshAll(); scheduleGrounding();
+    });
+  } else if (b.dataset.cutMsg) {
+    withBusy(b, async () => { await api(`/api/v1/chat/${b.dataset.cutMsg}`, { method: "DELETE" }); await refreshAll(); });
+  } else if (b.id === "lockBadge" || b.id === "toggleLockBtn") {
+    withBusy(b, async () => {
+      const ep = state.cockpit?.vision?.locked ? "/api/v1/vision/unlock" : "/api/v1/vision/lock";
+      await api(ep, { method: "POST" }); await refreshAll();
+    });
+  } else if (b.dataset.protectFile) {
+    withBusy(b, async () => {
+      await api("/api/v1/rules/protect", { method: "POST", body: JSON.stringify({ path: b.dataset.protectFile, protected: b.dataset.next === "true" }) });
       await refreshAll();
-      showToast(t.dataset.next === "true" ? "File protected." : "File unprotected.");
-    } else if (t.id === "planFromFileBtn") {
-      $("goalInput").value = `Update ${t.dataset.path} `;
-      switchTab("plan");
-      $("goalInput").focus();
-    } else if (t.id === "goPlanBtn") { switchTab("plan"); }
-    else if (t.dataset.editStep) { state.editingStepId = t.dataset.editStep; renderPlan(); }
-    else if (t.dataset.cancelEdit) { state.editingStepId = null; renderPlan(); }
-    else if (t.dataset.deleteStep) {
-      await api(`/api/v1/steps/${encodeURIComponent(t.dataset.deleteStep)}`, { method: "DELETE" });
+    });
+  } else if (b.dataset.approveStep) {
+    withBusy(b, async () => { await api(`/api/v1/steps/${encodeURIComponent(b.dataset.approveStep)}/approve-plan`, { method: "POST" }); await refreshAll(); showToast("Step approved for Antigravity."); });
+  } else if (b.dataset.deleteStep) {
+    withBusy(b, async () => { await api(`/api/v1/steps/${encodeURIComponent(b.dataset.deleteStep)}`, { method: "DELETE" }); await refreshAll(); });
+  } else if (b.dataset.runStep) {
+    withBusy(b, async () => { await api(`/api/v1/steps/${encodeURIComponent(b.dataset.runStep)}/run`, { method: "POST", body: JSON.stringify({ runner: $("runnerPick")?.value || "api" }) }); await refreshAll(); });
+  } else if (b.dataset.checkStep) {
+    withBusy(b, async () => { await api(`/api/v1/steps/${encodeURIComponent(b.dataset.checkStep)}/gate`, { method: "POST", body: JSON.stringify({ run_verify_cmd: true }) }); await refreshAll(); });
+  } else if (b.dataset.acceptStep) {
+    withBusy(b, async () => { await api(`/api/v1/steps/${encodeURIComponent(b.dataset.acceptStep)}/merge`, { method: "POST", body: JSON.stringify({ force: false }) }); await refreshAll(); showToast("Changes accepted."); });
+  } else if (b.dataset.discardStep) {
+    withBusy(b, async () => { await api(`/api/v1/steps/${encodeURIComponent(b.dataset.discardStep)}/rollback`, { method: "POST" }); await refreshAll(); showToast("Changes discarded."); });
+  } else if (b.dataset.cancelStep) {
+    withBusy(b, async () => { await api(`/api/v1/steps/${encodeURIComponent(b.dataset.cancelStep)}/abort`, { method: "POST" }); await refreshAll(); showToast("Run cancelled."); });
+  } else if (b.dataset.flattenStep) {
+    const prompt = state.diff?.abstraction?.flatten_prompt || "Simplify over-abstracted wrappers into concrete code.";
+    withBusy(b, async () => {
+      await api(`/api/v1/steps/${encodeURIComponent(b.dataset.flattenStep)}/feedback`, { method: "POST", body: JSON.stringify({ feedback: prompt }) });
       await refreshAll();
-      showToast("Draft step removed.");
-    } else if (t.dataset.approveStep) {
-      await api(`/api/v1/steps/${encodeURIComponent(t.dataset.approveStep)}/approve-plan`, { method: "POST" });
-      state.reviewStepId = t.dataset.approveStep;
+      showToast("Flatten steer sent — Antigravity or Re-run will simplify.");
+    });
+  } else if (b.id === "copyPromptBtn") {
+    navigator.clipboard.writeText(state.diff?.agent_prompt || "")
+      .then(() => showToast("Prompt copied."))
+      .catch(() => showToast("Copy failed — expand Manual prompt fallback.", true));
+  } else if (b.dataset.rmRule !== undefined) {
+    withBusy(b, () => saveVisionDoc((d) => { d.rules.splice(Number(b.dataset.rmRule), 1); }, "Rule removed."));
+  } else if (b.dataset.connect) {
+    withBusy(b, async () => {
+      await api("/api/v1/connect", { method: "POST", body: JSON.stringify({ client: b.dataset.connect, global: b.dataset.global === "true", sync_instructions: true }) });
       await refreshAll();
-      showToast("Step approved and ready for AI.");
-    } else if (t.dataset.openReview) {
-      state.reviewStepId = t.dataset.openReview;
-      switchTab("review");
-    } else if (t.id === "copyAgentPromptBtn" || t.id === "copyPromptInlineBtn") {
-      await copyText(state.reviewDiff?.agent_prompt || "", "Prompt for AI");
-    } else if (t.dataset.runStep) {
-      const runner = $("runnerPick")?.value || "api";
-      await api(`/api/v1/steps/${encodeURIComponent(t.dataset.runStep)}/run`, { method: "POST", body: JSON.stringify({ runner }) });
-      await refreshAll();
-      showToast("Step finished — inspect changes below.");
-    } else if (t.dataset.checkStep) {
-      await api(`/api/v1/steps/${encodeURIComponent(t.dataset.checkStep)}/gate`, { method: "POST", body: JSON.stringify({ run_verify_cmd: true }) });
-      await refreshAll();
-      showToast("Safety checks updated.");
-    } else if (t.dataset.acceptStep) {
-      await api(`/api/v1/steps/${encodeURIComponent(t.dataset.acceptStep)}/merge`, { method: "POST", body: JSON.stringify({ force: false }) });
-      await refreshAll();
-      showToast("Changes accepted into project.");
-    } else if (t.dataset.discardStep) {
-      await api(`/api/v1/steps/${encodeURIComponent(t.dataset.discardStep)}/rollback`, { method: "POST" });
-      await refreshAll();
-      showToast("Changes discarded.");
-    } else if (t.dataset.cancelStep) {
-      await api(`/api/v1/steps/${encodeURIComponent(t.dataset.cancelStep)}/abort`, { method: "POST" });
-      await refreshAll();
-      showToast("Run cancelled.");
-    } else if (t.dataset.rmRule !== undefined) {
-      const idx = Number(t.dataset.rmRule);
-      await saveRulesDoc((d) => { d.rules.splice(idx, 1); }, "Rule removed.");
-    } else if (t.dataset.connectClient) {
-      const global = t.dataset.global === "true";
-      const out = await api("/api/v1/connect", { method: "POST", body: JSON.stringify({ client: t.dataset.connectClient, global, sync_instructions: true }) });
-      await refreshAll();
-      const extra = (out.synced_instruction_files || []).length > 1 ? " & synced auto-loaded rules" : "";
-      showToast(`Connected ${out.client}${extra}.`);
-    }
-  } catch (err) { showToast(err.message, true); }
+      showToast(`Connected ${b.dataset.connect}.`);
+    });
+  }
 });
 
 setInterval(async () => {
-  if (document.hidden || state.editingStepId) return;
-  const activeTag = document.activeElement?.tagName;
-  if (activeTag === "INPUT" || activeTag === "TEXTAREA") return;
+  if (document.hidden || state.busy) return;
+  const tag = document.activeElement?.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA") return;
   try {
     const res = await api("/api/v1/revision");
     if (state.revision && res.revision && res.revision !== state.revision) {

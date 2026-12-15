@@ -128,6 +128,39 @@ CREATE INDEX IF NOT EXISTS idx_telemetry_repo
     ON telemetry_events(repo_id, created_at);
 "#;
 
+pub const SCHEMA_V5_DONE: i64 = 5;
+
+pub const SCHEMA_V6: &str = r#"
+CREATE TABLE IF NOT EXISTS chat_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    posture TEXT NOT NULL,
+    content TEXT NOT NULL,
+    step_id TEXT,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_chat_repo_id
+    ON chat_messages(repo_id, id);
+
+CREATE TABLE IF NOT EXISTS focus_pins (
+    repo_id TEXT NOT NULL,
+    path TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('file', 'doc')),
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(repo_id, path)
+);
+
+CREATE TABLE IF NOT EXISTS cockpit_settings (
+    repo_id TEXT PRIMARY KEY,
+    posture TEXT NOT NULL DEFAULT 'plan' CHECK (posture IN ('challenge', 'plan', 'build')),
+    strict_gate INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+"#;
+
 fn table_has_column(conn: &Connection, table: &str, col: &str) -> Result<bool> {
     let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
     let mut rows = stmt.query([])?;
@@ -164,6 +197,13 @@ pub fn run_migrations(conn: &mut Connection) -> Result<()> {
     }
     conn.execute(
         "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (5, ?1)",
+        params![now],
+    )?;
+
+    // Schema v6: Cockpit persisted chat thread, focus pins, and posture/strict gate settings.
+    conn.execute_batch(SCHEMA_V6)?;
+    conn.execute(
+        "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (6, ?1)",
         params![now],
     )?;
 

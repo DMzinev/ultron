@@ -238,33 +238,10 @@ fn build_slug_map(items: &[(String, PathBuf, u64)]) -> HashMap<String, String> {
 }
 
 fn extract_markdown_headings(body: &str) -> Vec<String> {
-    let mut headings = Vec::new();
-    let mut in_fence = false;
-    let mut fence_char = '`';
-
-    for line in body.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            let ch = trimmed.chars().next().unwrap_or('`');
-            if !in_fence {
-                in_fence = true;
-                fence_char = ch;
-            } else if ch == fence_char {
-                in_fence = false;
-            }
-            continue;
-        }
-        if in_fence {
-            continue;
-        }
-        if trimmed.starts_with('#') {
-            let title = trimmed.trim_start_matches('#').trim();
-            if !title.is_empty() {
-                headings.push(title.to_string());
-            }
-        }
-    }
-    headings
+    split_markdown_sections(body)
+        .into_iter()
+        .filter_map(|(heading, _)| heading)
+        .collect()
 }
 
 fn parse_csv_rows(text: &str, delimiter: char) -> Vec<Vec<String>> {
@@ -498,6 +475,19 @@ fn html_to_markdown(rel: &str, raw: &str) -> String {
     }
 }
 
+fn structured_config_markdown(
+    rel: &str,
+    fence: &str,
+    heading: &str,
+    section_title: &str,
+    keys: Option<Vec<&str>>,
+    pretty: String,
+) -> String {
+    let keys_note = keys
+        .map(|ks| format!("## {heading}\n{}\n\n", ks.join(", ")))
+        .unwrap_or_default();
+    format!("# {rel}\n\n{keys_note}## {section_title}\n\n```{fence}\n{pretty}\n```\n")
+}
 fn code_fence_lang(ext: &str) -> Option<&'static str> {
     match ext {
         "rs" => Some("rust"),
@@ -545,17 +535,15 @@ fn convert_text_to_markdown(rel: &str, ext: &str, raw_text: &str) -> (String, St
         }
         "json" => {
             let body = match serde_json::from_str::<serde_json::Value>(&norm) {
-                Ok(val) => {
-                    let pretty = serde_json::to_string_pretty(&val).unwrap_or_else(|_| norm.clone());
-                    let keys_note = val
-                        .as_object()
-                        .map(|obj| {
-                            let keys: Vec<&str> = obj.keys().map(String::as_str).collect();
-                            format!("## Top-Level Keys\n{}\n\n", keys.join(", "))
-                        })
-                        .unwrap_or_default();
-                    format!("# {rel}\n\n{keys_note}## Payload\n\n```json\n{pretty}\n```\n")
-                }
+                Ok(val) => structured_config_markdown(
+                    rel,
+                    "json",
+                    "Top-Level Keys",
+                    "Payload",
+                    val.as_object()
+                        .map(|o| o.keys().map(String::as_str).collect()),
+                    serde_json::to_string_pretty(&val).unwrap_or_else(|_| norm.clone()),
+                ),
                 Err(err) => format!(
                     "# {rel}\n\n> Parse warning: invalid JSON ({err}). Raw text preserved.\n\n```text\n{}\n```\n",
                     norm.trim()
@@ -565,17 +553,15 @@ fn convert_text_to_markdown(rel: &str, ext: &str, raw_text: &str) -> (String, St
         }
         "toml" => {
             let body = match toml::from_str::<toml::Value>(&norm) {
-                Ok(val) => {
-                    let pretty = toml::to_string_pretty(&val).unwrap_or_else(|_| norm.clone());
-                    let keys_note = val
-                        .as_table()
-                        .map(|tbl| {
-                            let keys: Vec<&str> = tbl.keys().map(String::as_str).collect();
-                            format!("## Top-Level Sections\n{}\n\n", keys.join(", "))
-                        })
-                        .unwrap_or_default();
-                    format!("# {rel}\n\n{keys_note}## Config\n\n```toml\n{pretty}\n```\n")
-                }
+                Ok(val) => structured_config_markdown(
+                    rel,
+                    "toml",
+                    "Top-Level Sections",
+                    "Config",
+                    val.as_table()
+                        .map(|t| t.keys().map(String::as_str).collect()),
+                    toml::to_string_pretty(&val).unwrap_or_else(|_| norm.clone()),
+                ),
                 Err(err) => format!(
                     "# {rel}\n\n> Parse warning: invalid TOML ({err}). Raw text preserved.\n\n```text\n{}\n```\n",
                     norm.trim()
@@ -700,6 +686,43 @@ fn write_docs_index(docs_dir: &Path, docs: &[EmbeddedDocRecord]) -> Result<PathB
     Ok(index_path)
 }
 
+fn write_or_use_cached_doc(
+    target_doc: &Path,
+    slug: &str,
+    rel: &str,
+    sha: &str,
+    format: &str,
+    status: DocStatus,
+    byte_len: u64,
+    body: &str,
+    skipped_cached: &mut usize,
+    converted_count: &mut usize,
+) -> Result<EmbeddedDocRecord> {
+    let expected_source = format!(".ultron/inbox/{rel}");
+    if let Some(existing) = parse_existing_doc_record(target_doc, slug) {
+        if existing.sha256 == sha && existing.status == status && existing.source_path == expected_source
+        {
+            *skipped_cached += 1;
+            return Ok(existing);
+        }
+    }
+    let (rendered, md_tokens, sections) =
+        render_doc_file(rel, sha, format, status, byte_len, body);
+    fs::write(target_doc, rendered)?;
+    *converted_count += 1;
+    Ok(EmbeddedDocRecord {
+        slug: slug.to_string(),
+        source_path: expected_source,
+        doc_path: format!(".ultron/docs/{slug}.md"),
+        format: format.to_string(),
+        status,
+        sha256: sha.to_string(),
+        raw_bytes: byte_len,
+        md_tokens,
+        sections,
+    })
+}
+
 /// Synchronize `.ultron/inbox/` into strict frontmatter Markdown files under `.ultron/docs/`.
 pub fn sync_inbox_docs(repo_root: &Path) -> Result<DocsSyncReport> {
     let canonical_root = normalize_repo_root(repo_root);
@@ -707,16 +730,14 @@ pub fn sync_inbox_docs(repo_root: &Path) -> Result<DocsSyncReport> {
     let inbox_dir = ultron_dir.join("inbox");
     let docs_dir = ultron_dir.join("docs");
 
-    ensure_clean_dir_entry(&canonical_root, &ultron_dir)?;
-    ensure_clean_dir_entry(&canonical_root, &inbox_dir)?;
-    ensure_clean_dir_entry(&canonical_root, &docs_dir)?;
-
+    for dir in [&ultron_dir, &inbox_dir, &docs_dir] {
+        ensure_clean_dir_entry(&canonical_root, dir)?;
+    }
     fs::create_dir_all(&inbox_dir)?;
     fs::create_dir_all(&docs_dir)?;
-
-    ensure_clean_dir_entry(&canonical_root, &ultron_dir)?;
-    ensure_clean_dir_entry(&canonical_root, &inbox_dir)?;
-    ensure_clean_dir_entry(&canonical_root, &docs_dir)?;
+    for dir in [&ultron_dir, &inbox_dir, &docs_dir] {
+        ensure_clean_dir_entry(&canonical_root, dir)?;
+    }
 
     let mut inbox_items = Vec::new();
     collect_inbox_files(&inbox_dir, &inbox_dir, &mut inbox_items)?;
@@ -740,53 +761,36 @@ pub fn sync_inbox_docs(repo_root: &Path) -> Result<DocsSyncReport> {
             .and_then(|e| e.to_str())
             .map(|e| e.to_ascii_lowercase())
             .unwrap_or_default();
-
-        let expected_source = format!(".ultron/inbox/{rel}");
+        let fallback_fmt = if ext.is_empty() {
+            "binary".to_string()
+        } else {
+            ext.clone()
+        };
 
         if *byte_len > MAX_INBOX_FILE_BYTES {
-            let synthetic_key = format!("too_large:{rel}:{byte_len}");
-            let sha = sha256_hex(synthetic_key.as_bytes());
-            if let Some(existing) = parse_existing_doc_record(&target_doc, slug) {
-                if existing.sha256 == sha
-                    && existing.status == DocStatus::TooLarge
-                    && existing.source_path == expected_source
-                {
-                    skipped_cached += 1;
-                    records.push(existing);
-                    continue;
-                }
-            }
+            let sha = sha256_hex(format!("too_large:{rel}:{byte_len}").as_bytes());
             let body = format!(
                 "# {rel}\n\n> Status: `too_large` ({byte_len} bytes exceeds {MAX_INBOX_FILE_BYTES}-byte limit). Split or summarize this file before embedding.\n"
             );
-            let (rendered, md_tokens, sections) = render_doc_file(
+            records.push(write_or_use_cached_doc(
+                &target_doc,
+                slug,
                 rel,
                 &sha,
-                if ext.is_empty() { "binary" } else { &ext },
+                &fallback_fmt,
                 DocStatus::TooLarge,
                 *byte_len,
                 &body,
-            );
-            fs::write(&target_doc, rendered)?;
-            converted_count += 1;
-            records.push(EmbeddedDocRecord {
-                slug: slug.clone(),
-                source_path: format!(".ultron/inbox/{rel}"),
-                doc_path: format!(".ultron/docs/{doc_filename}"),
-                format: if ext.is_empty() { "binary".into() } else { ext },
-                status: DocStatus::TooLarge,
-                sha256: sha,
-                raw_bytes: *byte_len,
-                md_tokens,
-                sections,
-            });
+                &mut skipped_cached,
+                &mut converted_count,
+            )?);
             continue;
         }
 
         let bytes = fs::read(abs_path)?;
         let sha = sha256_hex(&bytes);
         if let Some(existing) = parse_existing_doc_record(&target_doc, slug) {
-            if existing.sha256 == sha && existing.source_path == expected_source {
+            if existing.sha256 == sha && existing.source_path == format!(".ultron/inbox/{rel}") {
                 skipped_cached += 1;
                 records.push(existing);
                 continue;
@@ -805,9 +809,8 @@ pub fn sync_inbox_docs(repo_root: &Path) -> Result<DocsSyncReport> {
         } else if matches!(ext.as_str(), "docx" | "xlsx" | "pptx" | "zip" | "exe" | "dll" | "bin")
             || bytes.contains(&0)
         {
-            let fmt = if ext.is_empty() { "binary".into() } else { ext.clone() };
             (
-                fmt,
+                fallback_fmt,
                 DocStatus::UnsupportedBinary,
                 format!(
                     "# {rel}\n\n> Status: `unsupported_binary` (binary or archive payload cannot be converted safely with zero-dep text extraction).\n"
@@ -820,7 +823,7 @@ pub fn sync_inbox_docs(repo_root: &Path) -> Result<DocsSyncReport> {
                     (fmt, DocStatus::Ok, body)
                 }
                 Err(_) => (
-                    if ext.is_empty() { "binary".into() } else { ext.clone() },
+                    fallback_fmt,
                     DocStatus::UnsupportedBinary,
                     format!(
                         "# {rel}\n\n> Status: `unsupported_binary` (non-UTF-8 byte stream).\n"
@@ -829,21 +832,18 @@ pub fn sync_inbox_docs(repo_root: &Path) -> Result<DocsSyncReport> {
             }
         };
 
-        let (rendered, md_tokens, sections) =
-            render_doc_file(rel, &sha, &format, status, *byte_len, &body);
-        fs::write(&target_doc, rendered)?;
-        converted_count += 1;
-        records.push(EmbeddedDocRecord {
-            slug: slug.clone(),
-            source_path: format!(".ultron/inbox/{rel}"),
-            doc_path: format!(".ultron/docs/{doc_filename}"),
-            format,
+        records.push(write_or_use_cached_doc(
+            &target_doc,
+            slug,
+            rel,
+            &sha,
+            &format,
             status,
-            sha256: sha,
-            raw_bytes: *byte_len,
-            md_tokens,
-            sections,
-        });
+            *byte_len,
+            &body,
+            &mut skipped_cached,
+            &mut converted_count,
+        )?);
     }
 
     // Prune stale Ultron-managed doc files whose source was removed from `.ultron/inbox/`.
@@ -930,9 +930,9 @@ pub fn read_docs_index(repo_root: &Path) -> Result<Option<String>> {
     Ok(Some(fs::read_to_string(index_path)?))
 }
 
-fn split_markdown_sections(body: &str) -> Vec<(String, String)> {
-    let mut sections: Vec<(String, String)> = Vec::new();
-    let mut current_heading = "Overview".to_string();
+fn split_markdown_sections(body: &str) -> Vec<(Option<String>, String)> {
+    let mut sections: Vec<(Option<String>, String)> = Vec::new();
+    let mut current_heading: Option<String> = None;
     let mut current_lines: Vec<String> = Vec::new();
     let mut in_fence = false;
     let mut fence_char = '`';
@@ -956,11 +956,11 @@ fn split_markdown_sections(body: &str) -> Vec<(String, String)> {
                 if !current_lines.is_empty() {
                     let block = current_lines.join("\n").trim().to_string();
                     if !block.is_empty() {
-                        sections.push((current_heading.clone(), block));
+                        sections.push((current_heading.take(), block));
                     }
                     current_lines.clear();
                 }
-                current_heading = heading.to_string();
+                current_heading = Some(heading.to_string());
                 current_lines.push(line.to_string());
                 continue;
             }
@@ -1028,7 +1028,8 @@ pub fn slice_docs_for_query(
         let source_path = fm.get("source").cloned().unwrap_or_default();
         let doc_path = format!(".ultron/docs/{stem}.md");
 
-        for (heading, content) in split_markdown_sections(&body) {
+        for (heading_opt, content) in split_markdown_sections(&body) {
+            let heading = heading_opt.unwrap_or_else(|| "Overview".to_string());
             let heading_low = heading.to_ascii_lowercase();
             let body_low = content.to_ascii_lowercase();
             let mut score = 0usize;

@@ -1,5 +1,6 @@
 //! Ultron Harness: Diff parsing, worktree management, surgical context, guardrail gates, hooks, and runners.
 
+pub mod abstraction;
 pub mod api_runner;
 pub mod config;
 pub mod context;
@@ -14,12 +15,19 @@ pub mod runner;
 pub mod workspace;
 pub mod worktree;
 
+pub use abstraction::{
+    analyze_diff_abstraction, evaluate_goal_grounding, AbstractionFinding, AbstractionLevel,
+    DiffAbstractionReport, GoalGroundingReport, GroundingLevel,
+};
 pub use api_runner::{
-    execute_api_runner, execute_api_runner_with_config, strip_diff_fences, ApiRunResult,
-    ApiRunnerConfig,
+    execute_api_runner, execute_api_runner_with_config, request_challenge_critique,
+    request_challenge_critique_with_config, strip_diff_fences, ApiRunResult, ApiRunnerConfig,
 };
 pub use config::{ApiSectionConfig, HarnessConfig, RunnerProfile};
-pub use context::{compile_surgical_context, detect_verify_command, SurgicalPacket};
+pub use context::{
+    compile_surgical_context, compile_surgical_context_with_focus, detect_verify_command,
+    SurgicalPacket,
+};
 pub use diff::{
     apply_patch_in_memory, extract_file_patch, is_file_deleted_in_diff, parse_unified_diff,
     DiffHunk, ParsedDiff,
@@ -34,9 +42,9 @@ pub use hook::{
     install_pre_commit_hook, pre_commit_hook_status, uninstall_pre_commit_hook, HookStatus,
 };
 pub use human::{
-    humanize_gate_verdict, propose_steps_from_goal, summarize_codebase, summarize_diff_changes,
-    AreaSummary, CodebaseOverview, FileCard, FileChangeSummary, PlainCheck, PlainWarning,
-    ProposedStep,
+    humanize_gate_verdict, propose_steps_from_goal, propose_steps_with_focus, summarize_codebase,
+    summarize_diff_changes, AreaSummary, CodebaseOverview, FileCard, FileChangeSummary, PlainCheck,
+    PlainWarning, ProposedStep,
 };
 pub use renderers::{format_structural_rule, render_packet, PacketFormat};
 pub use runner::{

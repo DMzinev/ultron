@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Ultron — Code Clarity &amp; AI Guardrails</title>
+  <title>Ultron — Focus &amp; Steering Cockpit</title>
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
@@ -13,169 +13,146 @@
       <div>
         <div class="title-row">
           <h1>Ultron</h1>
-          <span id="repoName" class="repo-name">Loading repository...</span>
+          <span id="repoName" class="repo-name">Loading...</span>
         </div>
         <div id="repoPath" class="muted small"></div>
       </div>
     </div>
     <div class="top-meta">
       <span id="savingsBadge" class="pill neutral hidden"></span>
-      <span id="lockBadge" class="pill neutral">Checking rules...</span>
+      <button id="lockBadge" type="button" class="pill-btn neutral">Checking rules...</button>
+      <span id="mcpBadge" class="pill neutral">MCP</span>
+      <button id="openRulesBtn" type="button" class="btn secondary small-btn">Rules &amp; MCP</button>
     </div>
   </header>
 
-  <nav class="tabbar" role="tablist" aria-label="Workspace sections">
-    <button type="button" class="tab active" role="tab" aria-selected="true" data-tab="understand">Understand</button>
-    <button type="button" class="tab" role="tab" aria-selected="false" data-tab="plan">Plan <span id="planCount" class="count hidden">0</span></button>
-    <button type="button" class="tab" role="tab" aria-selected="false" data-tab="review">Review <span id="reviewDot" class="dot hidden"></span></button>
-    <button type="button" class="tab" role="tab" aria-selected="false" data-tab="rules">Rules &amp; AI Tools</button>
-  </nav>
-
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
-  <main class="container">
-    <section id="tab-understand" class="tab-panel active" role="tabpanel">
-      <div class="stats-grid">
-        <div class="stat-card"><span class="stat-label">Files</span><strong id="statFiles">-</strong></div>
-        <div class="stat-card"><span class="stat-label">Connections</span><strong id="statEdges">-</strong></div>
-        <div class="stat-card"><span class="stat-label">Code health</span><strong id="statHealth">-</strong></div>
-        <div class="stat-card"><span class="stat-label">Protected files</span><strong id="statProtected">-</strong></div>
-        <button id="refreshMapBtn" type="button" class="btn secondary">Refresh map</button>
-      </div>
-
-      <div id="warningsBox" class="card warn-card hidden"></div>
-
-      <div class="understand-layout">
-        <div class="card list-pane">
-          <div class="pane-head">
-            <h2>Codebase map</h2>
-            <input id="fileSearch" type="search" placeholder="Filter files or functions...">
-          </div>
-          <div id="areaPills" class="chip-row"></div>
-          <div id="fileList" class="file-list"></div>
+  <main class="cockpit">
+    <section class="thread-col card" aria-label="Single prompt and agent steering">
+      <div class="row between col-head">
+        <div>
+          <h2>Prompt &amp; Steering</h2>
+          <span class="muted small">Steer Antigravity or API runner with focused context — zero bloat.</span>
         </div>
-
-        <div class="card detail-pane" id="fileDetail">
-          <p class="muted">Select a file on the left to see what it does, who uses it, and whether it should be protected.</p>
-        </div>
-      </div>
-    </section>
-
-    <section id="tab-plan" class="tab-panel" role="tabpanel">
-      <div class="card">
-        <h2>Plan your next change</h2>
-        <p class="muted">Describe what you want to build or fix. Ultron picks only the relevant files, protects sensitive code automatically, and scopes context without cutting tasks short.</p>
-        <form id="proposeForm" class="stack">
-          <label for="goalInput">What do you want to build or fix?</label>
-          <textarea id="goalInput" rows="2" placeholder="e.g. Add discount pricing calculation without touching auth"></textarea>
-          <div class="row">
-            <button type="submit" class="btn primary">Propose plan</button>
-          </div>
-        </form>
-
-        <details class="manual-drawer">
-          <summary>Add a step manually</summary>
-          <form id="manualStepForm" class="stack drawer-body">
-            <div class="two-col">
-              <div><label for="mTitle">Step title</label><input id="mTitle" type="text" placeholder="Short action title"></div>
-              <div><label for="mVerify">Test command (optional)</label><input id="mVerify" type="text" placeholder="e.g. cargo test or pytest"></div>
-            </div>
-            <div><label for="mIntent">What should change?</label><input id="mIntent" type="text" placeholder="Plain description of the expected change"></div>
-            <div><label for="mAllow">Allowed files (comma-separated)</label><input id="mAllow" type="text" placeholder="e.g. src/pricing.py"></div>
-            <div><button type="submit" class="btn secondary">Add draft step</button></div>
-          </form>
-        </details>
+        <button id="clearChatBtn" type="button" class="btn secondary small-btn">Fresh context</button>
       </div>
 
-      <div class="card">
-        <h2>Planned steps</h2>
-        <div id="stepsList" class="stack"></div>
-      </div>
-    </section>
+      <div id="threadList" class="thread-list"></div>
+      <div id="activeStepCard" class="stack"></div>
 
-    <section id="tab-review" class="tab-panel" role="tabpanel">
-      <div class="card">
+      <form id="promptForm" class="composer">
         <div class="row between">
-          <div>
-            <h2>Review changes</h2>
-            <p class="muted">Inspect what changed in plain English and check safety rules before accepting code.</p>
+          <div id="postureRow" class="chip-row" role="group" aria-label="Prompt posture">
+            <button type="button" class="chip" data-posture="challenge">Challenge (Read-Only)</button>
+            <button type="button" class="chip active" data-posture="plan">Plan</button>
+            <button type="button" class="chip" data-posture="build">Build</button>
           </div>
-          <select id="reviewStepSelect" aria-label="Select step to review"></select>
+          <div class="row">
+            <input id="docFileInput" type="file" multiple class="hidden">
+            <button id="attachDocBtn" type="button" class="btn secondary small-btn">+ Attach file</button>
+          </div>
         </div>
-        <div id="reviewLockBanner" class="warn-banner hidden">
-          <span>Lock project rules first so AI edits can be verified cleanly.</span>
-          <button id="reviewLockBtn" type="button" class="btn primary small-btn">Lock rules</button>
+
+        <div class="prompt-wrap">
+          <textarea id="promptInput" rows="3" placeholder="Tell Ultron what to inspect, challenge, plan, or steer... Type @ to pin a file or drop specs/CSVs/HTML here."></textarea>
+          <div id="atPicker" class="at-picker hidden"></div>
         </div>
-        <div id="reviewBody" class="stack"></div>
-      </div>
+
+        <div class="row between">
+          <span id="dropHint" class="muted small">Drop files anywhere in composer to convert into .ultron/docs/*.md</span>
+          <button id="sendPromptBtn" type="submit" class="btn primary">Propose plan</button>
+        </div>
+      </form>
     </section>
 
-    <section id="tab-rules" class="tab-panel" role="tabpanel">
+    <aside class="rail-col stack" aria-label="Focus context and quality controls">
+      <section class="card stack">
+        <div class="row between">
+          <h2>Grounding &amp; Abstraction</h2>
+          <span id="groundingPill" class="pill neutral">Waiting</span>
+        </div>
+        <div id="groundingBox" class="small muted">Type a goal or pin files to measure concreteness and blast radius.</div>
+        <label class="toggle-row">
+          <input id="strictGateToggle" type="checkbox">
+          <span><strong>Strict Gate</strong> (block over-abstracted &amp; risky edits)</span>
+        </label>
+      </section>
+
+      <section class="card stack">
+        <div class="row between">
+          <h2>Focus Context <span class="muted small">(Read-Only)</span></h2>
+          <span id="focusCount" class="pill neutral">0 pinned</span>
+        </div>
+        <div id="pinnedChips" class="chip-row"></div>
+        <input id="fileFilterInput" type="search" placeholder="Filter repo files to pin or inspect...">
+        <div id="repoFilesList" class="file-list"></div>
+        <div>
+          <h3>Local Docs (.ultron/docs)</h3>
+          <div id="docsList" class="stack small"></div>
+        </div>
+      </section>
+
+      <section class="card stack">
+        <div class="row between">
+          <h2>Blast Radius &amp; Health</h2>
+          <strong id="healthStat" class="pill neutral">-</strong>
+        </div>
+        <div id="warningsList" class="stack small"></div>
+        <div id="inspectBox" class="stack small muted">Click any file above to inspect callers, dependencies, and Protect status.</div>
+      </section>
+    </aside>
+  </main>
+
+  <dialog id="rulesModal" class="modal">
+    <div class="stack">
+      <div class="row between">
+        <h2>Project Rules &amp; AI Tool Setup</h2>
+        <button id="closeRulesBtn" type="button" class="btn secondary small-btn">Close</button>
+      </div>
       <div class="two-col">
-        <div class="card stack">
+        <div class="stack">
           <div class="row between">
-            <h2>Project rules &amp; vision</h2>
-            <button id="toggleLockBtn" type="button" class="btn secondary">Lock rules</button>
+            <strong>Project Vision</strong>
+            <button id="toggleLockBtn" type="button" class="btn secondary small-btn">Lock rules</button>
           </div>
-          <p class="muted">Keep rules locked while an AI assistant works so it cannot rewrite goals or edit protected files.</p>
-          <label for="vSummary">Project goal</label>
+          <label for="vSummary">Goal</label>
           <textarea id="vSummary" rows="2"></textarea>
           <label for="vGoals">Priorities (one per line)</label>
           <textarea id="vGoals" rows="3"></textarea>
           <label for="vNonGoals">Do not do (one per line)</label>
           <textarea id="vNonGoals" rows="2"></textarea>
-          <div class="row">
-            <button id="saveVisionBtn" type="button" class="btn primary">Save rules</button>
-          </div>
+          <div><button id="saveVisionBtn" type="button" class="btn primary small-btn">Save rules</button></div>
         </div>
-
         <div class="stack">
-          <div class="card stack">
-            <h2>Protected files</h2>
-            <p class="muted">Files listed here are off-limits unless you unprotect them.</p>
-            <div id="protectedChips" class="chip-row"></div>
-            <div class="row">
-              <input id="protectPathInput" type="text" placeholder="e.g. src/auth/** or Cargo.toml">
-              <button id="addProtectBtn" type="button" class="btn secondary">Protect path</button>
-            </div>
-
-            <h3>Forbidden connections</h3>
-            <p class="muted">Prevent one part of the codebase from importing another.</p>
-            <div id="forbidChips" class="chip-row"></div>
-            <div class="row">
-              <input id="forbidFromInput" type="text" placeholder="From (e.g. ui/**)">
-              <input id="forbidToInput" type="text" placeholder="To (e.g. db/**)">
-              <button id="addForbidBtn" type="button" class="btn secondary">Add rule</button>
-            </div>
+          <strong>Protected Paths</strong>
+          <div id="protectedChips" class="chip-row"></div>
+          <div class="row">
+            <input id="protectPathInput" type="text" placeholder="e.g. Cargo.toml or src/auth/**">
+            <button id="addProtectBtn" type="button" class="btn secondary small-btn">Protect</button>
           </div>
-
-          <div class="card stack">
-            <h2>Connect your AI tool</h2>
-            <p class="muted">Link your coding assistant so it follows your plan and checks changes automatically.</p>
-            <div id="clientsList" class="stack"></div>
-            <div class="row between hook-row">
-              <div>
-                <strong>Git commit safety check</strong>
-                <div id="hookStatusText" class="muted small">Checking hook status...</div>
-              </div>
-              <button id="toggleHookBtn" type="button" class="btn secondary">Enable commit check</button>
-            </div>
-            <details>
-              <summary>Copy config for Antigravity, Codex, or other tools</summary>
-              <pre id="genericSnippet" class="code-box"></pre>
-            </details>
-            <div>
-              <div class="row between">
-                <strong>Starter prompt for any AI chat</strong>
-                <button id="copyStarterBtn" type="button" class="btn secondary small-btn">Copy starter prompt</button>
-              </div>
-              <pre id="starterPromptBox" class="code-box"></pre>
-            </div>
+          <strong>Blocked Imports</strong>
+          <div id="forbidChips" class="chip-row"></div>
+          <div class="row">
+            <input id="forbidFromInput" type="text" placeholder="From">
+            <input id="forbidToInput" type="text" placeholder="To">
+            <button id="addForbidBtn" type="button" class="btn secondary small-btn">Block</button>
           </div>
+          <strong>AI Assistants (MCP) &amp; Git Hook</strong>
+          <div id="clientsList" class="stack small"></div>
+          <div class="row between">
+            <span id="hookStatusText" class="muted small">Checking hook...</span>
+            <button id="toggleHookBtn" type="button" class="btn secondary small-btn">Toggle hook</button>
+          </div>
+          <details>
+            <summary>Starter prompt &amp; generic MCP config</summary>
+            <pre id="starterPromptBox" class="code-box"></pre>
+            <pre id="genericSnippet" class="code-box"></pre>
+          </details>
         </div>
       </div>
-    </section>
-  </main>
+    </div>
+  </dialog>
 
   <script src="/app.js"></script>
 </body>

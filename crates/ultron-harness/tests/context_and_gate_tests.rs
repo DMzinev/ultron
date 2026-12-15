@@ -772,3 +772,94 @@ fn test_gate_verify_cmd_large_output_does_not_deadlock() {
     assert_eq!(verdict.verify_exit_code, Some(0));
     assert!(!verdict.verify_output_tail.is_empty());
 }
+
+#[test]
+fn test_read_target_file_contents_rejects_escape_and_keeps_fitting_files() {
+    let dir = TempDir::new("safe_read_target_files");
+    let root = dir.path();
+    let repo = root.join("repo");
+    let outside = root.join("secret.txt");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(&outside, "TOP_SECRET").unwrap();
+    fs::write(repo.join("src/small.rs"), "pub fn ok() -> i32 { 1 }\n").unwrap();
+    fs::write(repo.join("src/large.rs"), "a".repeat(200)).unwrap();
+    fs::write(repo.join("src/tail.rs"), "pub fn tail() {}\n").unwrap();
+    fs::write(repo.join("src/binary.bin"), [0xff, 0xfe, 0x00]).unwrap();
+
+    #[cfg(windows)]
+    let symlink_created = std::os::windows::fs::symlink_file(&outside, repo.join("src/leak.rs")).is_ok();
+    #[cfg(unix)]
+    let symlink_created = std::os::unix::fs::symlink(&outside, repo.join("src/leak.rs")).is_ok();
+
+    let requested = vec![
+        "../secret.txt".to_string(),
+        "C:/Windows/win.ini".to_string(),
+        "/etc/passwd".to_string(),
+        "src/*.rs".to_string(),
+        "src/leak.rs".to_string(),
+        "src/large.rs".to_string(),
+        "src/small.rs".to_string(),
+        "src/binary.bin".to_string(),
+        "src/tail.rs".to_string(),
+    ];
+    let map = ultron_harness::read_target_file_contents(&repo, &requested, 100, 60);
+    assert!(!map.contains_key("../secret.txt"));
+    assert!(!map.contains_key("C:/Windows/win.ini"));
+    assert!(!map.contains_key("src/large.rs"));
+    assert!(!map.contains_key("src/binary.bin"));
+    if symlink_created {
+        assert!(!map.contains_key("src/leak.rs"), "symlink escape must be blocked");
+    }
+    assert!(map.contains_key("src/small.rs"));
+    // Even after hitting large.rs or budget pressure, fitting tail.rs is still included via `continue`
+    assert!(map.contains_key("src/tail.rs"));
+}
+
+#[test]
+fn test_compile_surgical_context_with_focus_and_budget_trimming() {
+    let dir = TempDir::new("focus_budget_trim");
+    let root = dir.path();
+    let graph = index_files(
+        root,
+        &[
+            ("src/a.rs", Language::Rust, "pub fn a() -> i32 { 1 }\n"),
+            ("src/ref.rs", Language::Rust, "pub fn ref_fn() {}\n"),
+        ],
+    );
+    let vision = locked_vision(vec![]);
+    let slices = vec![ultron_harness::DocSlice {
+        doc_path: ".ultron/docs/spec.md".into(),
+        source_path: ".ultron/inbox/spec.md".into(),
+        heading: "Rules".into(),
+        tokens: 80,
+        score: 5,
+        content: "Always validate inputs carefully. ".repeat(12),
+    }];
+    let step = make_step(vec!["src/a.rs"], vec![], 0);
+    let full = ultron_harness::compile_surgical_context_with_focus(
+        root,
+        &graph,
+        &vision,
+        &step,
+        &["src/ref.rs".to_string()],
+        &slices,
+    )
+    .unwrap();
+    assert_eq!(full.pinned_files, vec!["src/ref.rs".to_string()]);
+    assert_eq!(full.doc_slices.len(), 1);
+    let md = ultron_harness::render_packet(&full, ultron_harness::PacketFormat::Markdown);
+    assert!(md.contains("Read-Only Focus Context"));
+    assert!(md.contains("Local Reference Docs"));
+
+    let capped_step = make_step(vec!["src/a.rs"], vec![], 100);
+    let capped = ultron_harness::compile_surgical_context_with_focus(
+        root,
+        &graph,
+        &vision,
+        &capped_step,
+        &["src/ref.rs".to_string()],
+        &slices,
+    )
+    .unwrap();
+    assert!(capped.packet_tokens <= 100, "capped tokens={} exceeded 100", capped.packet_tokens);
+}

@@ -5,16 +5,17 @@ use std::path::Path;
 use std::process::Command;
 
 use globset::GlobSet;
-use petgraph::visit::EdgeRef;
 use ultron_core::{
     would_create_cycle, DependencyEdge, EdgeKind, GateVerdict, Language, PlanStep, PosixPath,
     Signature, StructuralRule, SymbolRecord, SystemGraph, VisionDoc,
 };
 use ultron_parser::{parse_source, CrossFileResolver};
 
+use crate::abstraction::{analyze_diff_abstraction, AbstractionLevel};
 use crate::context::{compile_glob_set, detect_verify_command};
 use crate::diff::{
-    apply_patch_in_memory, extract_file_patch, is_file_deleted_in_diff, parse_unified_diff,
+    apply_patch_in_memory, clear_outgoing_edges, extract_file_patch, is_file_deleted_in_diff,
+    is_supported_ast_language, load_head_file_content, parse_unified_diff,
 };
 use crate::error::Result;
 
@@ -38,21 +39,6 @@ impl Default for GateOptions {
             diff_already_applied: false,
         }
     }
-}
-
-pub(crate) fn is_supported_ast_language(lang: Language) -> bool {
-    matches!(
-        lang,
-        Language::Rust
-            | Language::Python
-            | Language::TypeScript
-            | Language::JavaScript
-            | Language::Go
-            | Language::Java
-            | Language::C
-            | Language::Cpp
-            | Language::Sql
-    )
 }
 
 fn is_public_symbol(sym: &SymbolRecord) -> bool {
@@ -209,14 +195,6 @@ fn check_boundaries(
     }
 }
 
-pub(crate) fn load_head_file_content(repo_root: &Path, file: &PosixPath) -> Option<String> {
-    let out =
-        crate::worktree::run_git(repo_root, &["show", &format!("HEAD:{}", file.as_str())]).ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
 fn load_base_symbols_for_applied_diff(
     repo_root: &Path,
     graph: &SystemGraph,
@@ -235,19 +213,6 @@ fn load_base_symbols_for_applied_diff(
         Vec::new()
     } else {
         graph.symbols.get(file).cloned().unwrap_or_default()
-    }
-}
-
-fn clear_outgoing_edges(graph: &mut SystemGraph, file: &PosixPath) {
-    if let Some(&idx) = graph.node_indices.get(file) {
-        let outgoing: Vec<_> = graph
-            .graph
-            .edges_directed(idx, petgraph::Direction::Outgoing)
-            .map(|e| e.id())
-            .collect();
-        for eid in outgoing {
-            graph.graph.remove_edge(eid);
-        }
     }
 }
 
@@ -484,6 +449,16 @@ pub fn evaluate_diff_gate(
 
     // Heuristic: silent error suppression on added lines
     heuristic_findings.extend(detect_silent_error_suppression(&parsed.added_lines));
+
+    // Heuristic: over-abstracted indirection / speculative layers / file sprawl
+    let abstraction_report =
+        analyze_diff_abstraction(repo_root, graph, diff_text, opts.diff_already_applied);
+    if abstraction_report.level == AbstractionLevel::OverAbstracted {
+        heuristic_findings.push(format!(
+            "Over-abstracted diff: {}",
+            abstraction_report.summary
+        ));
+    }
 
     if opts.strict_heuristics {
         blocking_reasons.extend(heuristic_findings);

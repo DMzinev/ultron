@@ -2,17 +2,18 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use ultron_core::{
-    normalize_repo_root, repo_id_for_root, ExecutionMode, GateVerdict, PlanStep, PosixPath,
-    StepStatus, SystemGraph, TelemetryEvent, VisionDoc,
+    normalize_repo_root, repo_id_for_root, strip_windows_verbatim, ExecutionMode, GateVerdict,
+    PlanStep, PosixPath, StepStatus, SystemGraph, TelemetryEvent, VisionDoc,
 };
 use ultron_store::SqliteStore;
 
 use crate::config::HarnessConfig;
-use crate::context::{compile_surgical_context, SurgicalPacket};
+use crate::context::{compile_surgical_context_with_focus, SurgicalPacket};
 use crate::diff::parse_unified_diff;
+use crate::docs::{slice_docs_for_query, DocSlice};
 use crate::error::{HarnessError, Result};
 use crate::gate::{evaluate_diff_gate, GateOptions};
 use crate::worktree::WorktreeManager;
@@ -49,8 +50,8 @@ pub fn step_diff_root(repo_root: &Path, step: &PlanStep) -> PathBuf {
     }
 }
 
-/// Read small allowed target files (up to `max_bytes_per_file` and `max_total_bytes`) so an MCP
-/// agent can receive full source context in one call without extra roundtrips.
+/// Read small allowed or pinned files (up to `max_bytes_per_file` and `max_total_bytes`) so an
+/// MCP agent receives full source context in one call without symlinks escaping `diff_root`.
 pub fn read_target_file_contents(
     diff_root: &Path,
     allowed_files: &[String],
@@ -59,27 +60,55 @@ pub fn read_target_file_contents(
 ) -> BTreeMap<String, String> {
     let mut contents = BTreeMap::new();
     let mut total = 0usize;
+    let Ok(canon_root_raw) = fs::canonicalize(diff_root) else {
+        return contents;
+    };
+    let canon_root = strip_windows_verbatim(canon_root_raw);
 
     for raw in allowed_files {
-        let norm = PosixPath::new(raw.trim()).as_str().to_string();
-        if norm.is_empty()
-            || norm.contains(['*', '?', '[', '{'])
-            || norm.starts_with('/')
-            || norm.contains("..")
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.contains(['*', '?', '[', '{', ':'])
+            || trimmed.starts_with('/')
+            || trimmed.starts_with('\\')
         {
             continue;
         }
-        let abs = diff_root.join(&norm);
-        let Ok(meta) = fs::metadata(&abs) else {
+        let norm = PosixPath::new(trimmed).as_str().to_string();
+        if norm.is_empty() || norm.contains("..") || norm.contains(':') {
+            continue;
+        }
+        let rel_path = Path::new(&norm);
+        if rel_path.is_absolute()
+            || rel_path
+                .components()
+                .any(|c| !matches!(c, Component::Normal(_)))
+        {
+            continue;
+        }
+
+        let abs = canon_root.join(rel_path);
+        let Ok(meta) = fs::symlink_metadata(&abs) else {
             continue;
         };
-        if !meta.is_file() || meta.len() as usize > max_bytes_per_file {
+        if meta.file_type().is_symlink() || !meta.is_file() {
             continue;
         }
-        if total + meta.len() as usize > max_total_bytes {
-            break;
+        let Ok(canon_abs_raw) = fs::canonicalize(&abs) else {
+            continue;
+        };
+        let canon_abs = strip_windows_verbatim(canon_abs_raw);
+        if !canon_abs.starts_with(&canon_root) {
+            continue;
         }
-        if let Ok(text) = fs::read_to_string(&abs) {
+        let file_len = meta.len() as usize;
+        if file_len > max_bytes_per_file {
+            continue;
+        }
+        if total + file_len > max_total_bytes {
+            continue;
+        }
+        if let Ok(text) = fs::read_to_string(&canon_abs) {
             total += text.len();
             contents.insert(norm, text);
         }
@@ -223,6 +252,11 @@ impl HarnessWorkspace {
             },
         };
 
+        let wt_existed_before = self
+            .repo_root
+            .join(".ultron/worktrees")
+            .join(&target.id)
+            .exists();
         let (branch, wt_path) = if mode == ExecutionMode::Worktree {
             let mut mgr = WorktreeManager::new(self.repo_root.clone());
             let wt = mgr.spawn_step_worktree(&target.id)?;
@@ -231,19 +265,59 @@ impl HarnessWorkspace {
             (None, None)
         };
 
-        let started = self.store.start_step(
+        let started = match self.store.start_step(
             &self.repo_id,
             &target.id,
             mode,
             branch.as_deref(),
             wt_path.as_deref(),
             None,
-        )?;
+        ) {
+            Ok(s) => s,
+            Err(err) => {
+                if mode == ExecutionMode::Worktree && !wt_existed_before {
+                    let _ = WorktreeManager::new(self.repo_root.clone()).remove_worktree(&target.id);
+                }
+                return Err(err.into());
+            }
+        };
 
         Ok(ClaimOutcome {
             active_step: Some(started),
             claimed: true,
         })
+    }
+
+    /// Resolve effective strict heuristic enforcement combining explicit override, config, and cockpit settings.
+    pub fn effective_strict_heuristics(&self, strict_override: Option<bool>) -> bool {
+        if let Some(val) = strict_override {
+            return val;
+        }
+        let cfg_strict = HarnessConfig::load(&self.repo_root).is_ok_and(|c| c.strict_heuristics);
+        let cockpit_strict = self
+            .store
+            .get_cockpit_settings(&self.repo_id)
+            .is_ok_and(|s| s.strict_gate);
+        cfg_strict || cockpit_strict
+    }
+
+    /// Collect pinned focus files (read-only) and query-matched `.ultron/docs` slices for `step`.
+    pub fn compile_focus_and_doc_context(&self, step: &PlanStep) -> (Vec<String>, Vec<DocSlice>) {
+        let pins = self.store.list_focus_pins(&self.repo_id).unwrap_or_default();
+        let mut pinned_files = Vec::new();
+        let mut pinned_doc_terms = Vec::new();
+        for pin in pins {
+            if pin.kind == "doc" {
+                pinned_doc_terms.push(pin.path);
+            } else {
+                pinned_files.push(pin.path);
+            }
+        }
+        let query = format!("{} {} {}", step.title, step.intent, pinned_doc_terms.join(" "));
+        let doc_slices = slice_docs_for_query(&self.repo_root, &query, 1200)
+            .map(|r| r.slices)
+            .unwrap_or_default();
+        (pinned_files, doc_slices)
     }
 
     /// Capture live diff for an active (`Running`/`Gated`) step, run the full guardrail gate,
@@ -279,7 +353,7 @@ impl HarnessWorkspace {
             &step,
             &diff_text,
             &GateOptions {
-                strict_heuristics: strict_override.unwrap_or(false) || cfg.strict_heuristics,
+                strict_heuristics: self.effective_strict_heuristics(strict_override),
                 run_verify_cmd,
                 verify_timeout_secs: cfg.timeout_secs,
                 diff_already_applied: true,
@@ -310,7 +384,8 @@ impl HarnessWorkspace {
         })
     }
 
-    /// Compile a `SurgicalPacket` for `step` and record compression telemetry when it is a real step.
+    /// Compile a `SurgicalPacket` for `step` enriched with Focus pins + `.ultron/docs` slices
+    /// and record compression telemetry when it is a real step.
     pub fn compile_context_and_record(
         &self,
         graph: &SystemGraph,
@@ -325,7 +400,15 @@ impl HarnessWorkspace {
         } else {
             self.repo_root.as_path()
         };
-        let packet = compile_surgical_context(context_root, graph, vision, step)?;
+        let (pinned_files, doc_slices) = self.compile_focus_and_doc_context(step);
+        let packet = compile_surgical_context_with_focus(
+            context_root,
+            graph,
+            vision,
+            step,
+            &pinned_files,
+            &doc_slices,
+        )?;
 
         if record_telemetry {
             self.store.record_telemetry(
@@ -460,6 +543,21 @@ impl HarnessWorkspace {
                 step.id,
                 step.status.as_str()
             )));
+        }
+
+        if let Some(pid) = step.runner_pid {
+            #[cfg(windows)]
+            {
+                let _ = std::process::Command::new("taskkill")
+                    .args(["/F", "/T", "/PID", &pid.to_string()])
+                    .output();
+            }
+            #[cfg(unix)]
+            {
+                let _ = std::process::Command::new("kill")
+                    .args(["-TERM", &pid.to_string()])
+                    .output();
+            }
         }
 
         if step.execution_mode == ExecutionMode::Worktree

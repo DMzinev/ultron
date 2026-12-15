@@ -3,10 +3,40 @@
 use std::fmt::Write as _;
 use std::str::FromStr;
 
+use serde::{Deserialize, Serialize};
 use ultron_core::StructuralRule;
 
-use crate::context::SurgicalPacket;
 use crate::error::HarnessError;
+
+/// Token-budgeted surgical context packet compiled for a single step.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SurgicalPacket {
+    pub step_id: String,
+    #[serde(default)]
+    pub step_title: String,
+    #[serde(default)]
+    pub step_intent: String,
+    pub vision_summary: String,
+    pub non_goals: Vec<String>,
+    pub structural_rules: Vec<StructuralRule>,
+    pub allowed_files: Vec<String>,
+    pub forbidden_files: Vec<String>,
+    pub acceptance_criteria: Vec<String>,
+    pub verify_cmd: Option<String>,
+    pub prior_remediation: Option<String>,
+    #[serde(default)]
+    pub human_feedback: Option<String>,
+    #[serde(default)]
+    pub pinned_files: Vec<String>,
+    #[serde(default)]
+    pub doc_slices: Vec<String>,
+    pub target_signatures: Vec<String>,
+    pub caller_signatures: Vec<String>,
+    pub dependency_signatures: Vec<String>,
+    pub packet_tokens: usize,
+    pub neighborhood_baseline_tokens: usize,
+    pub compression_pct: f64,
+}
 
 /// Output format for rendered surgical context packets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,6 +174,13 @@ fn render_markdown(packet: &SurgicalPacket) -> String {
         let _ = writeln!(out, "\n## Prior Gate Remediation\n{rem}");
     }
 
+    push_md_list(&mut out, "Read-Only Focus Context", &packet.pinned_files);
+    if !packet.doc_slices.is_empty() {
+        out.push_str("\n## Local Reference Docs\n");
+        for slice in &packet.doc_slices {
+            let _ = writeln!(out, "{slice}\n");
+        }
+    }
     push_md_list(&mut out, "Target Signatures", &packet.target_signatures);
     push_md_list(&mut out, "Caller Signatures", &packet.caller_signatures);
     push_md_list(
@@ -215,6 +252,8 @@ fn render_claude_xml(packet: &SurgicalPacket) -> String {
     if let Some(ref rem) = packet.prior_remediation {
         let _ = writeln!(out, "  <remediation>{}</remediation>", xml_escape(rem));
     }
+    push_xml_list(&mut out, "pinned_files", "path", &packet.pinned_files);
+    push_xml_list(&mut out, "doc_slices", "slice", &packet.doc_slices);
     push_xml_list(
         &mut out,
         "target_signatures",

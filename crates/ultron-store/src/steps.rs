@@ -238,7 +238,10 @@ impl SqliteStore {
         let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
         let step = fetch_step_for_repo(&tx, repo_id, step_id)?;
-        if !matches!(step.status, StepStatus::Approved | StepStatus::Gated) {
+        let can_rerun_feedback = step.status == StepStatus::Running
+            && step.runner_pid.is_none()
+            && step.human_feedback.is_some();
+        if !matches!(step.status, StepStatus::Approved | StepStatus::Gated) && !can_rerun_feedback {
             return Err(StoreError::InvalidStepTransition(format!(
                 "cannot start step '{}' from status '{}'",
                 step_id,

@@ -475,3 +475,78 @@ async fn test_api_runner_supports_new_and_deleted_files_and_rejects_traversal() 
         "pub fn created() -> i32 {\n    7\n}\n"
     );
 }
+
+#[tokio::test]
+async fn test_request_challenge_critique_ok_error_malformed_and_missing_key() {
+    // 1. Missing API key fails cleanly
+    let empty_cfg = ApiRunnerConfig {
+        api_base: "http://127.0.0.1:9999/v1".into(),
+        api_key: "   ".into(),
+        model: "m".into(),
+        max_retries: 0,
+    };
+    let err = ultron_harness::request_challenge_critique_with_config(
+        &empty_cfg,
+        5,
+        "sys",
+        "usr",
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("Missing API key"));
+
+    // 2. 200 OK returns critique body
+    let listener_ok = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_ok = listener_ok.local_addr().unwrap();
+    let srv_ok = tokio::spawn(async move {
+        let (mut stream, _) = listener_ok.accept().await.unwrap();
+        let _ = read_http_request(&mut stream).await;
+        write_openai_json_response(&mut stream, "Pin src/pricing.rs first before editing.").await;
+    });
+    let ok_cfg = ApiRunnerConfig {
+        api_base: format!("http://{addr_ok}/v1"),
+        api_key: "k".into(),
+        model: "m".into(),
+        max_retries: 0,
+    };
+    let reply = ultron_harness::request_challenge_critique_with_config(
+        &ok_cfg,
+        5,
+        "sys",
+        "usr",
+    )
+    .await
+    .unwrap();
+    srv_ok.await.unwrap();
+    assert!(reply.contains("Pin src/pricing.rs first"));
+
+    // 3. HTTP 500 error & malformed JSON return clean RunnerFailed
+    let listener_500 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_500 = listener_500.local_addr().unwrap();
+    let srv_500 = tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt;
+        for resp_body in [
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail",
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 9\r\nConnection: close\r\n\r\n{not_json",
+        ] {
+            let (mut stream, _) = listener_500.accept().await.unwrap();
+            let _ = read_http_request(&mut stream).await;
+            stream.write_all(resp_body.as_bytes()).await.unwrap();
+        }
+    });
+    let bad_cfg = ApiRunnerConfig {
+        api_base: format!("http://{addr_500}/v1"),
+        api_key: "k".into(),
+        model: "m".into(),
+        max_retries: 0,
+    };
+    let err_500 = ultron_harness::request_challenge_critique_with_config(&bad_cfg, 5, "s", "u")
+        .await
+        .unwrap_err();
+    assert!(err_500.to_string().contains("500"));
+    let err_json = ultron_harness::request_challenge_critique_with_config(&bad_cfg, 5, "s", "u")
+        .await
+        .unwrap_err();
+    assert!(err_json.to_string().contains("decode API JSON"));
+    srv_500.await.unwrap();
+}

@@ -895,3 +895,100 @@ fn test_mcp_docs_resource_read_clean_and_populated() {
         .unwrap_or("")
         .contains("api-spec.md"));
 }
+
+#[test]
+fn test_mcp_focus_pins_doc_slices_and_strict_gate() {
+    let repo = TempDir::new("mcp-focus-strict");
+    let repo_id = init_harness_repo(
+        repo.path(),
+        "Focus and strict gate test repo.",
+        "pub fn greet() -> i32 {\n    1\n}\n",
+    );
+    fs::write(
+        repo.path().join("src/reference.rs"),
+        "pub fn reference_rule() -> &'static str { \"keep-concrete\" }\n",
+    )
+    .unwrap();
+    fs::create_dir_all(repo.path().join(".ultron/inbox")).unwrap();
+    fs::write(
+        repo.path().join(".ultron/inbox/guide.md"),
+        "# Guide\n\n## Greet Behavior\nUpdate greet cleanly without extra wrappers.\n",
+    )
+    .unwrap();
+    ultron_harness::sync_inbox_docs(repo.path()).unwrap();
+
+    // Configure focus pin (read-only src/reference.rs), strict_gate = true, and approved step touching src/lib.rs ONLY
+    let step_id = {
+        let store = SqliteStore::open(repo.path().join(".ultron/harness.db")).unwrap();
+        store
+            .set_focus_pin(&repo_id, "src/reference.rs", "file", true)
+            .unwrap();
+        store
+            .update_cockpit_settings(&repo_id, "build", true)
+            .unwrap();
+        let step = store
+            .create_step(
+                &repo_id,
+                ultron_store::NewStep {
+                    id: None,
+                    title: "Update greet behavior".into(),
+                    intent: "Return 7 cleanly from greet".into(),
+                    allowed_files: vec!["src/lib.rs".into()],
+                    forbidden_files: vec![],
+                    acceptance_criteria: vec![],
+                    verify_cmd: None,
+                    token_budget: 0,
+                },
+            )
+            .unwrap();
+        store.approve_step_plan(&step.id).unwrap();
+        step.id
+    };
+
+    let mut state = McpServerState::new(repo.path().to_path_buf());
+    let (start_err, started) = call_tool(&mut state, 1, "start_next_step", json!({}));
+    assert!(!start_err, "start_next_step failed: {started}");
+    assert_eq!(started["focus_read_only"], true);
+    assert!(started["target_file_contents"]["src/lib.rs"].as_str().is_some());
+    assert!(started["focus_file_contents"]["src/reference.rs"]
+        .as_str()
+        .is_some_and(|s| s.contains("reference_rule")));
+    assert!(started["focus_file_contents"].get("src/lib.rs").is_none());
+    assert!(!started["doc_slices"].as_array().unwrap().is_empty());
+    // Allowed files remains strictly locked to src/lib.rs
+    assert_eq!(
+        started["active_step"]["allowed_files"],
+        json!(["src/lib.rs"])
+    );
+
+    // Over-abstracted edit must be blocked automatically by strict_gate via validate_diff
+    let over_diff = "\
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,3 +1,11 @@
+ pub fn greet() -> i32 {
+     1
+ }
++pub trait GreetTrait {
++    fn run(&self) -> i32;
++}
++pub struct GreetImpl;
++impl GreetTrait for GreetImpl {
++    fn run(&self) -> i32 { 7 }
++}
++pub fn forward_greet(g: &GreetImpl) -> i32 { g.run() }
+";
+    let (val_err, val_res) = call_tool(
+        &mut state,
+        2,
+        "validate_diff",
+        json!({ "step_id": step_id, "diff_text": over_diff }),
+    );
+    assert!(!val_err);
+    assert_eq!(val_res["passed"], false);
+    assert!(val_res["blocking_reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r.as_str().unwrap_or("").contains("Over-abstracted diff")));
+}
