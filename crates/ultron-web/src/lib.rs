@@ -191,23 +191,23 @@ pub fn create_router(state: Arc<WebAppState>) -> Router {
             get(routes::list_steps).post(routes::create_step),
         )
         .route(
-            "/api/v1/steps/:id",
+            "/api/v1/steps/{id}",
             put(routes::update_step).delete(routes::delete_step),
         )
         .route(
-            "/api/v1/steps/:id/approve-plan",
+            "/api/v1/steps/{id}/approve-plan",
             post(routes::approve_step_plan),
         )
-        .route("/api/v1/steps/:id/run", post(routes::run_step))
-        .route("/api/v1/steps/:id/diff", get(routes::get_step_diff))
-        .route("/api/v1/steps/:id/gate", post(routes::gate_step))
+        .route("/api/v1/steps/{id}/run", post(routes::run_step))
+        .route("/api/v1/steps/{id}/diff", get(routes::get_step_diff))
+        .route("/api/v1/steps/{id}/gate", post(routes::gate_step))
         .route(
-            "/api/v1/steps/:id/feedback",
+            "/api/v1/steps/{id}/feedback",
             post(routes::post_step_feedback),
         )
-        .route("/api/v1/steps/:id/merge", post(routes::merge_step))
-        .route("/api/v1/steps/:id/rollback", post(routes::rollback_step))
-        .route("/api/v1/steps/:id/abort", post(routes::abort_step))
+        .route("/api/v1/steps/{id}/merge", post(routes::merge_step))
+        .route("/api/v1/steps/{id}/rollback", post(routes::rollback_step))
+        .route("/api/v1/steps/{id}/abort", post(routes::abort_step))
         .route("/api/v1/integrations", get(routes::get_integrations))
         .route("/api/v1/connect", post(routes::post_connect_client))
         .route("/api/v1/hook", post(routes::post_toggle_hook))
@@ -221,7 +221,7 @@ pub fn create_router(state: Arc<WebAppState>) -> Router {
             post(routes::post_cockpit_grounding),
         )
         .route("/api/v1/cockpit/prompt", post(routes::post_cockpit_prompt))
-        .route("/api/v1/chat/:id", delete(routes::delete_chat_message))
+        .route("/api/v1/chat/{id}", delete(routes::delete_chat_message))
         .route("/api/v1/chat/clear", post(routes::post_clear_chat))
         .route(
             "/api/v1/focus",
