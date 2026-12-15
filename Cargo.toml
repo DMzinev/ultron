@@ -37,7 +37,7 @@ petgraph = { version = "0.6", features = ["serde-1"] }
 tree-sitter = "0.22"
 tree-sitter-python = "0.21"
 tree-sitter-javascript = "0.21"
-tree-sitter-typescript = "0.21"
+tree-sitter-typescript = "0.23"
 tree-sitter-rust = "0.21"
 tree-sitter-c = "0.21"
 tree-sitter-cpp = "0.21"
