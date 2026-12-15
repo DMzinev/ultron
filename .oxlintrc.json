@@ -1,0 +1,19 @@
+{
+  "categories": {
+    "correctness": "error",
+    "suspicious": "error"
+  },
+  "rules": {
+    "no-empty": "error",
+    "no-unused-vars": "error",
+    "eqeqeq": "error",
+    "no-var": "error",
+    "prefer-const": "error",
+    "no-shadow": "warn",
+    "no-console": "error"
+  },
+  "env": {
+    "browser": true,
+    "es2022": true
+  }
+}

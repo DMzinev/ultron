@@ -1,7 +1,9 @@
 //! Control Room REST route handlers organized by domain: status/codebase, vision, steps, integrations.
 
 mod cockpit;
+mod cockpit_io;
 mod integrations;
+mod step_runner;
 mod steps;
 mod vision;
 
@@ -17,18 +19,19 @@ use ultron_harness::{summarize_codebase, HarnessConfig, BUILTIN_CLI_RUNNERS};
 use crate::{Result, WebAppState, WebError};
 
 pub use cockpit::{
-    delete_chat_message, get_cockpit, get_docs, get_focus_pins, post_clear_chat,
-    post_cockpit_grounding, post_cockpit_prompt, post_focus_pin, post_upload_doc,
+    delete_chat_message, get_cockpit, post_clear_chat, post_cockpit_grounding, post_cockpit_prompt,
     put_cockpit_settings,
 };
+pub use cockpit_io::{get_docs, get_focus_pins, post_focus_pin, post_upload_doc};
 pub use integrations::{
     get_integrations, post_connect_client, post_toggle_hook, ConnectClientRequest,
     ToggleHookRequest,
 };
+pub use step_runner::{run_step, RunStepRequest};
 pub use steps::{
     abort_step, approve_step_plan, create_step, delete_step, gate_step, get_step_diff, list_steps,
-    merge_step, post_propose_plan, post_step_feedback, rollback_step, run_step, update_step,
-    CreateStepRequest, GateStepRequest, MergeStepRequest, ProposePlanRequest, RunStepRequest,
+    merge_step, post_propose_plan, post_step_feedback, rollback_step, update_step,
+    CreateStepRequest, GateStepRequest, MergeStepRequest, ProposePlanRequest,
     StepFeedbackRequest, UpdateStepRequest,
 };
 pub use vision::{

@@ -327,6 +327,81 @@ fn handle_prompt_get(name: &str, args: &Value) -> Result<Value> {
     }))
 }
 
+fn handle_initialize(state: &mut McpServerState, req: &JsonRpcRequest, req_id: Value) -> JsonRpcResponse {
+    state.update_roots_from_initialize(req.params.as_ref());
+    JsonRpcResponse::success(
+        req_id,
+        json!({
+            "protocolVersion": PROTOCOL_VERSION,
+            "capabilities": {
+                "tools": { "listChanged": false },
+                "resources": { "subscribe": false, "listChanged": false },
+                "prompts": { "listChanged": false }
+            },
+            "serverInfo": {
+                "name": "ultron-mcp-rust",
+                "version": env!("CARGO_PKG_VERSION")
+            },
+            "instructions": MCP_SERVER_INSTRUCTIONS
+        }),
+    )
+}
+
+fn handle_tools_call(state: &mut McpServerState, params: Value, req_id: Value) -> JsonRpcResponse {
+    let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    let args = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    if tool_name.is_empty() {
+        return JsonRpcResponse::error(req_id, -32602, "Missing parameter 'name'");
+    }
+    let tool_res = match state.resolve_target_repo(&args) {
+        Ok(repo_root) => match state.repo_context_mut(repo_root) {
+            Ok(ctx) => ToolRegistry::dispatch_in_repo(tool_name, &args, ctx),
+            Err(e) => ToolCallResult::error(e.to_string()),
+        },
+        Err(e) => ToolCallResult::error(e.to_string()),
+    };
+    match serde_json::to_value(tool_res) {
+        Ok(val) => JsonRpcResponse::success(req_id, val),
+        Err(e) => JsonRpcResponse::error(req_id, -32603, e.to_string()),
+    }
+}
+
+fn handle_resources_read_rpc(
+    state: &mut McpServerState,
+    params: Option<&Value>,
+    req_id: Value,
+) -> JsonRpcResponse {
+    let uri = params
+        .and_then(|p| p.get("uri"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if uri.is_empty() {
+        return JsonRpcResponse::error(req_id, -32602, "Missing parameter 'uri'");
+    }
+    match handle_resource_read(uri, state) {
+        Ok(val) => JsonRpcResponse::success(req_id, val),
+        Err(e) => JsonRpcResponse::error(req_id, -32602, e.to_string()),
+    }
+}
+
+fn handle_prompts_get_rpc(params: Value, req_id: Value) -> JsonRpcResponse {
+    let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    let args = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    if name.is_empty() {
+        return JsonRpcResponse::error(req_id, -32602, "Missing parameter 'name'");
+    }
+    match handle_prompt_get(name, &args) {
+        Ok(val) => JsonRpcResponse::success(req_id, val),
+        Err(e) => JsonRpcResponse::error(req_id, -32602, e.to_string()),
+    }
+}
+
 /// Dispatches an inbound JSON-RPC 2.0 frame against multi-repo `McpServerState`.
 pub fn handle_json_rpc_request(line: &str, state: &mut McpServerState) -> Option<String> {
     let req: JsonRpcRequest = match serde_json::from_str(line) {
@@ -338,93 +413,14 @@ pub fn handle_json_rpc_request(line: &str, state: &mut McpServerState) -> Option
     };
 
     let req_id = req.id.clone().unwrap_or(Value::Null);
-
     let resp = match req.method.as_str() {
-        "initialize" => {
-            state.update_roots_from_initialize(req.params.as_ref());
-            let result = json!({
-                "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": {
-                    "tools": { "listChanged": false },
-                    "resources": { "subscribe": false, "listChanged": false },
-                    "prompts": { "listChanged": false }
-                },
-                "serverInfo": {
-                    "name": "ultron-mcp-rust",
-                    "version": env!("CARGO_PKG_VERSION")
-                },
-                "instructions": MCP_SERVER_INSTRUCTIONS
-            });
-            JsonRpcResponse::success(req_id, result)
-        }
-        "tools/list" => {
-            let result = json!({ "tools": state.tools.list_tools() });
-            JsonRpcResponse::success(req_id, result)
-        }
-        "tools/call" => {
-            let params = req.params.unwrap_or(Value::Null);
-            let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let args = params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
-
-            if tool_name.is_empty() {
-                JsonRpcResponse::error(req_id, -32602, "Missing parameter 'name'")
-            } else {
-                let tool_res = match state.resolve_target_repo(&args) {
-                    Ok(repo_root) => match state.repo_context_mut(repo_root) {
-                        Ok(ctx) => ToolRegistry::dispatch_in_repo(tool_name, &args, ctx),
-                        Err(e) => ToolCallResult::error(e.to_string()),
-                    },
-                    Err(e) => ToolCallResult::error(e.to_string()),
-                };
-                match serde_json::to_value(tool_res) {
-                    Ok(val) => JsonRpcResponse::success(req_id, val),
-                    Err(e) => JsonRpcResponse::error(req_id, -32603, e.to_string()),
-                }
-            }
-        }
-        "resources/list" => {
-            let result = json!({ "resources": list_resources() });
-            JsonRpcResponse::success(req_id, result)
-        }
-        "resources/read" => {
-            let uri = req
-                .params
-                .as_ref()
-                .and_then(|p| p.get("uri"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            if uri.is_empty() {
-                JsonRpcResponse::error(req_id, -32602, "Missing parameter 'uri'")
-            } else {
-                match handle_resource_read(uri, state) {
-                    Ok(val) => JsonRpcResponse::success(req_id, val),
-                    Err(e) => JsonRpcResponse::error(req_id, -32602, e.to_string()),
-                }
-            }
-        }
-        "prompts/list" => {
-            let result = json!({ "prompts": list_prompts() });
-            JsonRpcResponse::success(req_id, result)
-        }
-        "prompts/get" => {
-            let params = req.params.unwrap_or(Value::Null);
-            let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let args = params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
-            if name.is_empty() {
-                JsonRpcResponse::error(req_id, -32602, "Missing parameter 'name'")
-            } else {
-                match handle_prompt_get(name, &args) {
-                    Ok(val) => JsonRpcResponse::success(req_id, val),
-                    Err(e) => JsonRpcResponse::error(req_id, -32602, e.to_string()),
-                }
-            }
-        }
+        "initialize" => handle_initialize(state, &req, req_id),
+        "tools/list" => JsonRpcResponse::success(req_id, json!({ "tools": state.tools.list_tools() })),
+        "tools/call" => handle_tools_call(state, req.params.unwrap_or(Value::Null), req_id),
+        "resources/list" => JsonRpcResponse::success(req_id, json!({ "resources": list_resources() })),
+        "resources/read" => handle_resources_read_rpc(state, req.params.as_ref(), req_id),
+        "prompts/list" => JsonRpcResponse::success(req_id, json!({ "prompts": list_prompts() })),
+        "prompts/get" => handle_prompts_get_rpc(req.params.unwrap_or(Value::Null), req_id),
         "ping" => JsonRpcResponse::success(req_id, json!({})),
         method if method.starts_with("notifications/") => return None,
         unknown => JsonRpcResponse::error(req_id, -32601, format!("Method not found: {unknown}")),

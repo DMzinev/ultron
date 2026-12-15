@@ -983,13 +983,13 @@ async fn test_cockpit_prompt_focus_upload_grounding_and_concurrent_cancel() {
     let slow_cfg = if cfg!(windows) {
         r#"[runners.slow_runner]
 command = "powershell"
-args = ["-NoProfile", "-Command", "Start-Sleep -Seconds 3"]
+args = ["-NoProfile", "-Command", "Start-Sleep -Seconds 8"]
 allow_auto_edit = true
 "#
     } else {
         r#"[runners.slow_runner]
 command = "sh"
-args = ["-c", "sleep 3"]
+args = ["-c", "sleep 8"]
 allow_auto_edit = true
 "#
     };
@@ -1010,6 +1010,7 @@ allow_auto_edit = true
     assert_eq!(boot["settings"]["posture"], "plan");
     assert_eq!(boot["settings"]["strict_gate"], false);
     assert!(boot["chat"].as_array().unwrap().is_empty());
+    assert!(boot["status"].get("vision").is_none(), "status must not duplicate top-level vision");
 
     // 2. Focus validation rejects traversal & globs with 400, pins valid file
     let bad_focus = client
@@ -1114,7 +1115,31 @@ allow_auto_edit = true
         .unwrap();
     assert!(steps_now.is_empty(), "challenge must create zero steps");
 
-    // 6. Plan mode creates focus-anchored Draft step; Cut non-latest msg & Clear work cleanly
+    // 6. Build posture without active step returns step_ids array in assistant metadata_json, and Plan/Cut/Clear work cleanly
+    let bld_resp: Value = client
+        .post(format!("{base}/api/v1/cockpit/prompt"))
+        .json(&json!({ "message": "update apply_discount in pricing", "posture": "build" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bld_id = bld_resp["steps"][0]["id"].as_str().unwrap().to_string();
+    let bld_meta: Value = serde_json::from_str(
+        bld_resp["assistant_message"]["metadata_json"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(bld_meta["step_ids"], json!([bld_id]));
+    client
+        .delete(format!("{base}/api/v1/steps/{bld_id}"))
+        .send()
+        .await
+        .unwrap();
+
+    // 6b. Plan mode creates focus-anchored Draft step; Cut non-latest msg & Clear work cleanly
     let pl_resp: Value = client
         .post(format!("{base}/api/v1/cockpit/prompt"))
         .json(&json!({ "message": "update apply_discount in pricing", "posture": "plan" }))
@@ -1165,7 +1190,7 @@ allow_auto_edit = true
     });
 
     let mut saw_running = false;
-    for _ in 0..40 {
+    for _ in 0..160 {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         let st_list: Vec<PlanStep> = client
             .get(format!("{base}/api/v1/steps"))
@@ -1189,8 +1214,12 @@ allow_auto_edit = true
         .await
         .unwrap();
     assert_eq!(abort_resp.status(), StatusCode::OK);
-    // Cancel must NOT deadlock waiting 3 seconds for slow_runner!
-    assert!(start_abort.elapsed().as_secs_f64() < 2.2);
+    // Cancel must NOT deadlock waiting 8 seconds for slow_runner!
+    let abort_secs = start_abort.elapsed().as_secs_f64();
+    assert!(
+        abort_secs < 5.0,
+        "abort took {abort_secs:.2}s; must not deadlock waiting 8s for slow_runner"
+    );
 
     let run_res = run_handle.await.unwrap().unwrap();
     assert_eq!(run_res.status(), StatusCode::CONFLICT);

@@ -8,6 +8,7 @@ pub mod diff;
 pub mod docs;
 pub mod error;
 pub mod gate;
+pub mod grounding;
 pub mod hook;
 pub mod human;
 pub mod renderers;
@@ -16,9 +17,9 @@ pub mod workspace;
 pub mod worktree;
 
 pub use abstraction::{
-    analyze_diff_abstraction, evaluate_goal_grounding, AbstractionFinding, AbstractionLevel,
-    DiffAbstractionReport, GoalGroundingReport, GroundingLevel,
+    analyze_diff_abstraction, AbstractionFinding, AbstractionLevel, DiffAbstractionReport,
 };
+pub use grounding::{evaluate_goal_grounding, GoalGroundingReport, GroundingLevel};
 pub use api_runner::{
     execute_api_runner, execute_api_runner_with_config, request_challenge_critique,
     request_challenge_critique_with_config, strip_diff_fences, ApiRunResult, ApiRunnerConfig,

@@ -319,6 +319,91 @@ fn main() -> Result<()> {
     }
 }
 
+fn dispatch_plan_action(root: &std::path::Path, action: PlanAction) -> Result<()> {
+    match action {
+        PlanAction::Add {
+            id,
+            title,
+            intent,
+            allow,
+            forbid,
+            criteria,
+            verify,
+            budget,
+            json,
+        } => handle_plan_add(
+            root, id, title, intent, allow, forbid, criteria, verify, budget, json,
+        ),
+        PlanAction::List { json } => handle_plan_list(root, json),
+        PlanAction::Show { step_id, json } => handle_plan_show(root, &step_id, json),
+        PlanAction::Approve { step_id, json } => handle_plan_approve(root, &step_id, json),
+        PlanAction::Feedback {
+            step_id,
+            message,
+            json,
+        } => handle_plan_feedback(root, &step_id, &message, json),
+    }
+}
+
+fn dispatch_docs_action(root: &std::path::Path, action: DocsAction) -> Result<()> {
+    match action {
+        DocsAction::Sync { json } => handle_docs_sync(root, json),
+        DocsAction::List { json } => handle_docs_list(root, json),
+        DocsAction::Slice {
+            query,
+            budget,
+            json,
+        } => handle_docs_slice(root, &query, budget, json),
+    }
+}
+
+fn dispatch_command(root: PathBuf, cmd: Commands) -> Result<()> {
+    match cmd {
+        Commands::Init => handle_init(&root),
+        Commands::Vision { action } => handle_vision(&root, action),
+        Commands::Plan { action } => dispatch_plan_action(&root, action),
+        Commands::Context {
+            target,
+            format,
+            budget,
+        } => handle_context(&root, &target, &format, budget),
+        Commands::Run {
+            step_id,
+            runner,
+            auto_edit,
+        } => handle_run(&root, &step_id, runner, auto_edit),
+        Commands::Gate {
+            staged,
+            step,
+            diff,
+            strict,
+            json,
+            min_health,
+            max_cycles,
+        } => handle_gate(
+            &root, staged, step, diff, strict, json, min_health, max_cycles,
+        ),
+        Commands::Approve { step_id, force } => handle_approve(&root, &step_id, force),
+        Commands::Rollback { step_id } => handle_rollback(&root, step_id),
+        Commands::Abort { step_id } => handle_abort(&root, step_id),
+        Commands::Hook { action } => handle_hook(&root, action),
+        Commands::Connect {
+            client,
+            global,
+            sync_instructions,
+        } => handle_connect(&root, &client, global, sync_instructions),
+        Commands::Status { json } => handle_status(&root, json),
+        Commands::Scan { target, format } => {
+            let scan_root = target.map(|p| normalize_repo_root(&p)).unwrap_or(root);
+            handle_scan(&scan_root, &format)
+        }
+        Commands::BlastRadius { target } => handle_blast_radius(&root, &target),
+        Commands::Docs { action } => dispatch_docs_action(&root, action),
+        Commands::Ui { port, no_open } => handle_ui(&root, port, no_open),
+        Commands::Mcp => unreachable!(),
+    }
+}
+
 fn run_cli() -> Result<()> {
     let cli = Cli::parse();
     let raw_root = cli
@@ -331,94 +416,17 @@ fn run_cli() -> Result<()> {
         Some(Commands::Mcp) => {
             // Strict Stdio Firewall: bind logs strictly to stderr
             tracing_subscriber::fmt().with_writer(io::stderr).init();
-            handle_mcp(&root)?;
+            handle_mcp(&root)
         }
         Some(cmd) => {
             init_default_logging();
-            match cmd {
-                Commands::Init => handle_init(&root)?,
-                Commands::Vision { action } => handle_vision(&root, action)?,
-                Commands::Plan { action } => match action {
-                    PlanAction::Add {
-                        id,
-                        title,
-                        intent,
-                        allow,
-                        forbid,
-                        criteria,
-                        verify,
-                        budget,
-                        json,
-                    } => handle_plan_add(
-                        &root, id, title, intent, allow, forbid, criteria, verify, budget, json,
-                    )?,
-                    PlanAction::List { json } => handle_plan_list(&root, json)?,
-                    PlanAction::Show { step_id, json } => handle_plan_show(&root, &step_id, json)?,
-                    PlanAction::Approve { step_id, json } => {
-                        handle_plan_approve(&root, &step_id, json)?
-                    }
-                    PlanAction::Feedback {
-                        step_id,
-                        message,
-                        json,
-                    } => handle_plan_feedback(&root, &step_id, &message, json)?,
-                },
-                Commands::Context {
-                    target,
-                    format,
-                    budget,
-                } => handle_context(&root, &target, &format, budget)?,
-                Commands::Run {
-                    step_id,
-                    runner,
-                    auto_edit,
-                } => handle_run(&root, &step_id, runner, auto_edit)?,
-                Commands::Gate {
-                    staged,
-                    step,
-                    diff,
-                    strict,
-                    json,
-                    min_health,
-                    max_cycles,
-                } => handle_gate(
-                    &root, staged, step, diff, strict, json, min_health, max_cycles,
-                )?,
-                Commands::Approve { step_id, force } => handle_approve(&root, &step_id, force)?,
-                Commands::Rollback { step_id } => handle_rollback(&root, step_id)?,
-                Commands::Abort { step_id } => handle_abort(&root, step_id)?,
-                Commands::Hook { action } => handle_hook(&root, action)?,
-                Commands::Connect {
-                    client,
-                    global,
-                    sync_instructions,
-                } => handle_connect(&root, &client, global, sync_instructions)?,
-                Commands::Status { json } => handle_status(&root, json)?,
-                Commands::Scan { target, format } => {
-                    let scan_root = target.map(|p| normalize_repo_root(&p)).unwrap_or(root);
-                    handle_scan(&scan_root, &format)?;
-                }
-                Commands::BlastRadius { target } => handle_blast_radius(&root, &target)?,
-                Commands::Docs { action } => match action {
-                    DocsAction::Sync { json } => handle_docs_sync(&root, json)?,
-                    DocsAction::List { json } => handle_docs_list(&root, json)?,
-                    DocsAction::Slice {
-                        query,
-                        budget,
-                        json,
-                    } => handle_docs_slice(&root, &query, budget, json)?,
-                },
-                Commands::Ui { port, no_open } => handle_ui(&root, port, no_open)?,
-                Commands::Mcp => unreachable!(),
-            }
+            dispatch_command(root, cmd)
         }
         None => {
             init_default_logging();
-            handle_ui(&root, 8000, false)?;
+            handle_ui(&root, 8000, false)
         }
     }
-
-    Ok(())
 }
 
 fn init_default_logging() {

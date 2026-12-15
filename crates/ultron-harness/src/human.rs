@@ -74,11 +74,17 @@ pub struct FileChangeSummary {
     pub headline: String,
 }
 
+fn default_check_status() -> String {
+    "pass".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlainCheck {
     pub id: String,
     pub label: String,
     pub passed: bool,
+    #[serde(default = "default_check_status")]
+    pub status: String,
     pub detail: String,
 }
 
@@ -134,6 +140,112 @@ fn protected_patterns_and_set(vision: &VisionDoc) -> (Vec<String>, GlobSet) {
     (patterns, set)
 }
 
+fn collect_connected_paths<'a>(
+    items: impl IntoIterator<Item = PosixPath>,
+    graph: &'a SystemGraph,
+) -> Vec<String> {
+    items
+        .into_iter()
+        .filter(|p| graph.files.contains_key(p))
+        .map(|p| p.as_str().to_string())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+fn build_file_card_and_warning(
+    graph: &SystemGraph,
+    protected_set: &GlobSet,
+    max_cx_limit: u32,
+    path: &PosixPath,
+    line_count: usize,
+    lang: Language,
+) -> (FileCard, Option<PlainWarning>) {
+    let path_str = path.as_str().to_string();
+    let area = area_for_path(&path_str);
+    let lang_label = language_label(lang).to_string();
+    let is_protected = protected_set.is_match(&path_str);
+
+    let callers = collect_connected_paths(graph.immediate_callers(path), graph);
+    let dependencies = collect_connected_paths(graph.immediate_dependencies(path), graph);
+
+    let sym_records = graph.symbols.get(path).map(Vec::as_slice).unwrap_or(&[]);
+    let (worst_sym, max_complexity) = sym_records
+        .iter()
+        .max_by_key(|s| s.cyclomatic_complexity)
+        .map(|s| {
+            (
+                s.qualified_name.as_deref().unwrap_or(&s.name).to_string(),
+                s.cyclomatic_complexity,
+            )
+        })
+        .unwrap_or_else(|| (String::from("file"), 0));
+    let symbols: Vec<String> = sym_records
+        .iter()
+        .map(|s| s.qualified_name.as_deref().unwrap_or(&s.name).to_string())
+        .collect();
+
+    let caller_count = callers.len();
+    let risk_note = if caller_count >= 3 {
+        Some(format!(
+            "Used by {caller_count} files — changes here affect many parts of the app."
+        ))
+    } else if max_complexity > max_cx_limit {
+        Some(format!(
+            "Complex logic inside (score {max_complexity}) — break edits into small pieces."
+        ))
+    } else {
+        None
+    };
+
+    let warning = (max_complexity > max_cx_limit).then(|| PlainWarning {
+        severity: "medium".to_string(),
+        title: format!("Complex logic in {path_str}"),
+        explanation: format!(
+            "Function `{worst_sym}` has complexity {max_complexity} (threshold {max_cx_limit}) — split into smaller helpers."
+        ),
+        files: vec![path_str.clone()],
+    });
+
+    let card = FileCard {
+        path: path_str,
+        area,
+        language: lang_label,
+        line_count,
+        max_complexity,
+        caller_count,
+        callers,
+        dependencies,
+        symbols,
+        is_protected,
+        risk_note,
+    };
+    (card, warning)
+}
+
+fn summarize_area_groups(files: &[FileCard]) -> Vec<AreaSummary> {
+    let mut area_langs: BTreeMap<String, (usize, BTreeSet<String>, usize)> = BTreeMap::new();
+    for f in files {
+        let entry = area_langs
+            .entry(f.area.clone())
+            .or_insert_with(|| (0, BTreeSet::new(), 0));
+        entry.0 += 1;
+        entry.1.insert(f.language.clone());
+        if f.is_protected {
+            entry.2 += 1;
+        }
+    }
+    area_langs
+        .into_iter()
+        .map(|(name, (file_count, langs, protected_count))| AreaSummary {
+            name,
+            file_count,
+            languages: langs.into_iter().collect(),
+            protected_count,
+        })
+        .collect()
+}
+
 /// Build a plain-English architectural overview for humans exploring a repository.
 pub fn summarize_codebase(graph: &SystemGraph, vision: &VisionDoc) -> CodebaseOverview {
     let anti_patterns = scan_anti_patterns(graph);
@@ -151,89 +263,20 @@ pub fn summarize_codebase(graph: &SystemGraph, vision: &VisionDoc) -> CodebaseOv
         .unwrap_or(20);
 
     let mut files = Vec::with_capacity(graph.files.len());
-    let mut area_langs: BTreeMap<String, (usize, BTreeSet<String>, usize)> = BTreeMap::new();
     let mut warnings = Vec::new();
-
     for (path, rec) in &graph.files {
-        let path_str = path.as_str().to_string();
-        let area = area_for_path(&path_str);
-        let lang = language_label(rec.language).to_string();
-        let is_protected = protected_set.is_match(&path_str);
-
-        let callers: Vec<String> = graph
-            .immediate_callers(path)
-            .into_iter()
-            .filter(|p| graph.files.contains_key(p))
-            .map(|p| p.as_str().to_string())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        let dependencies: Vec<String> = graph
-            .immediate_dependencies(path)
-            .into_iter()
-            .filter(|p| graph.files.contains_key(p))
-            .map(|p| p.as_str().to_string())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-
-        let sym_records = graph.symbols.get(path).map(Vec::as_slice).unwrap_or(&[]);
-        let max_complexity = sym_records
-            .iter()
-            .map(|s| s.cyclomatic_complexity)
-            .max()
-            .unwrap_or(0);
-        let symbols: Vec<String> = sym_records
-            .iter()
-            .map(|s| s.qualified_name.as_deref().unwrap_or(&s.name).to_string())
-            .collect();
-
-        let caller_count = callers.len();
-        let risk_note = if caller_count >= 3 {
-            Some(format!(
-                "Used by {caller_count} files — changes here affect many parts of the app."
-            ))
-        } else if max_complexity > max_cx_limit {
-            Some(format!(
-                "Complex logic inside (score {max_complexity}) — break edits into small pieces."
-            ))
-        } else {
-            None
-        };
-
-        if max_complexity > max_cx_limit {
-            warnings.push(PlainWarning {
-                severity: "medium".to_string(),
-                title: format!("Complex logic in {path_str}"),
-                explanation: format!(
-                    "{path_str} has a high complexity score ({max_complexity}), which can make AI edits error-prone."
-                ),
-                files: vec![path_str.clone()],
-            });
+        let (card, warn) = build_file_card_and_warning(
+            graph,
+            &protected_set,
+            max_cx_limit,
+            path,
+            rec.line_count,
+            rec.language,
+        );
+        files.push(card);
+        if let Some(w) = warn {
+            warnings.push(w);
         }
-
-        let entry = area_langs
-            .entry(area.clone())
-            .or_insert_with(|| (0, BTreeSet::new(), 0));
-        entry.0 += 1;
-        entry.1.insert(lang.clone());
-        if is_protected {
-            entry.2 += 1;
-        }
-
-        files.push(FileCard {
-            path: path_str,
-            area,
-            language: lang,
-            line_count: rec.line_count,
-            max_complexity,
-            caller_count,
-            callers,
-            dependencies,
-            symbols,
-            is_protected,
-            risk_note,
-        });
     }
 
     for cycle in detect_cycles(graph) {
@@ -248,16 +291,7 @@ pub fn summarize_codebase(graph: &SystemGraph, vision: &VisionDoc) -> CodebaseOv
         });
     }
 
-    let areas: Vec<AreaSummary> = area_langs
-        .into_iter()
-        .map(|(name, (file_count, langs, protected_count))| AreaSummary {
-            name,
-            file_count,
-            languages: langs.into_iter().collect(),
-            protected_count,
-        })
-        .collect();
-
+    let areas = summarize_area_groups(&files);
     files.sort_by(|a, b| a.path.cmp(&b.path));
     warnings.sort_by(|a, b| {
         let rank = |s: &str| match s {
@@ -342,6 +376,189 @@ fn format_list_preview(items: &[String]) -> String {
     }
 }
 
+fn collect_diff_symbol_changes(
+    repo_root: &Path,
+    file: &PosixPath,
+    status: &str,
+    patch: Option<&str>,
+    head_content: Option<String>,
+    disk_content: Option<String>,
+    diff_already_applied: bool,
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let lang = file
+        .extension()
+        .map(Language::from_extension)
+        .unwrap_or(Language::Unknown);
+    if !is_supported_ast_language(lang) {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+
+    let base_src = if status == "added" {
+        String::new()
+    } else if diff_already_applied {
+        head_content.unwrap_or_default()
+    } else {
+        disk_content.clone().unwrap_or_default()
+    };
+
+    let new_src = if status == "removed" {
+        String::new()
+    } else if diff_already_applied {
+        disk_content.unwrap_or_default()
+    } else if let Some(p) = patch {
+        apply_patch_in_memory(&base_src, p).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let _ = repo_root;
+
+    let base_syms = if base_src.is_empty() {
+        BTreeMap::new()
+    } else {
+        symbol_map(file, &base_src, lang)
+    };
+    let new_syms = if new_src.is_empty() {
+        BTreeMap::new()
+    } else {
+        symbol_map(file, &new_src, lang)
+    };
+
+    let mut added = Vec::new();
+    let mut modified = Vec::new();
+    let mut removed = Vec::new();
+    for (name, new_body) in &new_syms {
+        match base_syms.get(name) {
+            None => added.push(name.clone()),
+            Some(old_body) if old_body != new_body => modified.push(name.clone()),
+            _ => {}
+        }
+    }
+    for name in base_syms.keys() {
+        if !new_syms.contains_key(name) {
+            removed.push(name.clone());
+        }
+    }
+    (added, modified, removed)
+}
+
+fn format_diff_headline(
+    status: &str,
+    lines_added: usize,
+    lines_removed: usize,
+    added: &[String],
+    modified: &[String],
+    removed: &[String],
+) -> String {
+    if status == "removed" {
+        return format!("Removed file (-{lines_removed} lines)");
+    }
+    if !added.is_empty() && modified.is_empty() && removed.is_empty() {
+        return format!(
+            "Added {} (+{lines_added} lines)",
+            format_list_preview(added)
+        );
+    }
+    if !modified.is_empty() || !added.is_empty() || !removed.is_empty() {
+        let mut parts = Vec::new();
+        if !added.is_empty() {
+            parts.push(format!("added {}", format_list_preview(added)));
+        }
+        if !modified.is_empty() {
+            parts.push(format!("updated {}", format_list_preview(modified)));
+        }
+        if !removed.is_empty() {
+            parts.push(format!("removed {}", format_list_preview(removed)));
+        }
+        let joined = parts.join(", ");
+        let mut chars = joined.chars();
+        let cap = match chars.next() {
+            Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+            None => "Updated".to_string(),
+        };
+        return format!("{cap} (+{lines_added} / -{lines_removed} lines)");
+    }
+    if status == "added" {
+        format!("Created file (+{lines_added} lines)")
+    } else {
+        format!("Updated (+{lines_added} / -{lines_removed} lines)")
+    }
+}
+
+fn summarize_single_diff_file(
+    repo_root: &Path,
+    diff_text: &str,
+    file: PosixPath,
+    diff_already_applied: bool,
+) -> FileChangeSummary {
+    let path_str = file.as_str().to_string();
+    let deleted = is_file_deleted_in_diff(diff_text, &file);
+    let patch = extract_file_patch(diff_text, &file);
+    if patch.is_none() && !deleted {
+        return FileChangeSummary {
+            headline: format!("Updated binary file {path_str}"),
+            path: path_str,
+            status: "binary".to_string(),
+            lines_added: 0,
+            lines_removed: 0,
+            added_symbols: Vec::new(),
+            modified_symbols: Vec::new(),
+            removed_symbols: Vec::new(),
+        };
+    }
+
+    let (lines_added, lines_removed, patch_is_new) = patch
+        .as_deref()
+        .map(count_patch_lines)
+        .unwrap_or((0, 0, false));
+    let head_content = if diff_already_applied && !deleted {
+        load_head_file_content(repo_root, &file)
+    } else {
+        None
+    };
+    let disk_content = std::fs::read_to_string(repo_root.join(file.to_path_buf())).ok();
+
+    let status = if deleted {
+        "removed"
+    } else if patch_is_new
+        || (diff_already_applied && head_content.is_none())
+        || (!diff_already_applied && disk_content.is_none())
+    {
+        "added"
+    } else {
+        "modified"
+    }
+    .to_string();
+
+    let (added_symbols, modified_symbols, removed_symbols) = collect_diff_symbol_changes(
+        repo_root,
+        &file,
+        &status,
+        patch.as_deref(),
+        head_content,
+        disk_content,
+        diff_already_applied,
+    );
+    let headline = format_diff_headline(
+        &status,
+        lines_added,
+        lines_removed,
+        &added_symbols,
+        &modified_symbols,
+        &removed_symbols,
+    );
+
+    FileChangeSummary {
+        path: path_str,
+        status,
+        lines_added,
+        lines_removed,
+        added_symbols,
+        modified_symbols,
+        removed_symbols,
+        headline,
+    }
+}
+
 /// Summarize what actually changed per file in plain English using tree-sitter AST + unified diff.
 pub fn summarize_diff_changes(
     repo_root: &Path,
@@ -349,186 +566,98 @@ pub fn summarize_diff_changes(
     diff_text: &str,
     diff_already_applied: bool,
 ) -> Vec<FileChangeSummary> {
-    let parsed = parse_unified_diff(diff_text);
-    let mut out = Vec::with_capacity(parsed.touched_files.len());
+    parse_unified_diff(diff_text)
+        .touched_files
+        .into_iter()
+        .map(|file| summarize_single_diff_file(repo_root, diff_text, file, diff_already_applied))
+        .collect()
+}
 
-    for file in parsed.touched_files {
-        let path_str = file.as_str().to_string();
-        let deleted = is_file_deleted_in_diff(diff_text, &file);
-        let patch = extract_file_patch(diff_text, &file);
+fn classify_blocking_reason(low: &str) -> (bool, bool, bool, bool) {
+    let matches_any = |needles: &[&str]| needles.iter().any(|n| low.contains(n));
+    let scope = matches_any(&[
+        "is outside step allowed_files",
+        "outside allowed_files",
+        "not covered by allowed_files",
+        "forbidden_files",
+        "matches a forbidden",
+        "protected vision file",
+        "cannot be modified during a step",
+    ]);
+    let rules = matches_any(&[
+        "matches a protected",
+        "protected path",
+        "forbid_import",
+        "forbidden import rule",
+        "max_complexity",
+        "max complexity",
+        "vision lock",
+        "vision is unlocked",
+        "vision file .ultron/vision.md",
+    ]);
+    let deps = matches_any(&[
+        "circular dependency",
+        "import cycle",
+        "circular import",
+    ]);
+    let tests = matches_any(&["verification command", "verify_cmd"]);
+    (scope, rules, deps, tests)
+}
 
-        if patch.is_none() && !deleted {
-            let status = "binary".to_string();
-            let headline = format!("Updated binary file {path_str}");
-            out.push(FileChangeSummary {
-                path: path_str,
-                status,
-                lines_added: 0,
-                lines_removed: 0,
-                added_symbols: Vec::new(),
-                modified_symbols: Vec::new(),
-                removed_symbols: Vec::new(),
-                headline,
-            });
-            continue;
-        }
-
-        let (lines_added, lines_removed, patch_is_new) = patch
-            .as_deref()
-            .map(count_patch_lines)
-            .unwrap_or((0, 0, false));
-
-        let head_content = if diff_already_applied && !deleted {
-            load_head_file_content(repo_root, &file)
+fn build_test_plain_check(
+    verdict: &GateVerdict,
+    step: &PlanStep,
+    test_hits: &[String],
+) -> PlainCheck {
+    let test_failed = verdict.verify_exit_code.is_some_and(|c| c != 0) || !test_hits.is_empty();
+    if test_failed {
+        let detail = if !test_hits.is_empty() {
+            test_hits.join("; ")
         } else {
-            None
-        };
-        let disk_content = std::fs::read_to_string(repo_root.join(file.to_path_buf())).ok();
-
-        let status = if deleted {
-            "removed"
-        } else if patch_is_new
-            || (diff_already_applied && head_content.is_none())
-            || (!diff_already_applied && disk_content.is_none())
-        {
-            "added"
-        } else {
-            "modified"
-        }
-        .to_string();
-
-        let lang = file
-            .extension()
-            .map(Language::from_extension)
-            .unwrap_or(Language::Unknown);
-
-        let (mut added_symbols, mut modified_symbols, mut removed_symbols) =
-            (Vec::new(), Vec::new(), Vec::new());
-
-        if is_supported_ast_language(lang) {
-            let base_src = if status == "added" {
-                String::new()
-            } else if diff_already_applied {
-                head_content.unwrap_or_default()
-            } else {
-                disk_content.clone().unwrap_or_default()
-            };
-
-            let new_src = if deleted {
-                String::new()
-            } else if diff_already_applied {
-                disk_content.unwrap_or_default()
-            } else if let Some(ref p) = patch {
-                apply_patch_in_memory(&base_src, p).unwrap_or_default()
-            } else {
-                String::new()
-            };
-
-            let base_syms = if base_src.is_empty() {
-                BTreeMap::new()
-            } else {
-                symbol_map(&file, &base_src, lang)
-            };
-            let new_syms = if new_src.is_empty() {
-                BTreeMap::new()
-            } else {
-                symbol_map(&file, &new_src, lang)
-            };
-
-            for (name, new_body) in &new_syms {
-                match base_syms.get(name) {
-                    None => added_symbols.push(name.clone()),
-                    Some(old_body) if old_body != new_body => modified_symbols.push(name.clone()),
-                    _ => {}
-                }
-            }
-            for name in base_syms.keys() {
-                if !new_syms.contains_key(name) {
-                    removed_symbols.push(name.clone());
-                }
-            }
-        }
-
-        let headline = if status == "removed" {
-            format!("Removed file (-{lines_removed} lines)")
-        } else if !added_symbols.is_empty()
-            && modified_symbols.is_empty()
-            && removed_symbols.is_empty()
-        {
             format!(
-                "Added {} (+{lines_added} lines)",
-                format_list_preview(&added_symbols)
+                "Test command failed (exit code {})",
+                verdict.verify_exit_code.unwrap_or(1)
             )
-        } else if !modified_symbols.is_empty()
-            || !added_symbols.is_empty()
-            || !removed_symbols.is_empty()
-        {
-            let mut parts = Vec::new();
-            if !added_symbols.is_empty() {
-                parts.push(format!("added {}", format_list_preview(&added_symbols)));
-            }
-            if !modified_symbols.is_empty() {
-                parts.push(format!(
-                    "updated {}",
-                    format_list_preview(&modified_symbols)
-                ));
-            }
-            if !removed_symbols.is_empty() {
-                parts.push(format!("removed {}", format_list_preview(&removed_symbols)));
-            }
-            let joined = parts.join(", ");
-            let mut chars = joined.chars();
-            let cap = match chars.next() {
-                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
-                None => "Updated".to_string(),
-            };
-            format!("{cap} (+{lines_added} / -{lines_removed} lines)")
-        } else if status == "added" {
-            format!("Created file (+{lines_added} lines)")
-        } else {
-            format!("Updated (+{lines_added} / -{lines_removed} lines)")
         };
-
-        out.push(FileChangeSummary {
-            path: path_str,
-            status,
-            lines_added,
-            lines_removed,
-            added_symbols,
-            modified_symbols,
-            removed_symbols,
-            headline,
-        });
+        return PlainCheck {
+            id: "tests".to_string(),
+            label: "Tests and checks passed".to_string(),
+            passed: false,
+            status: "fail".to_string(),
+            detail,
+        };
     }
 
-    out
+    if verdict.verify_exit_code == Some(0) {
+        let detail = step.verify_cmd.as_ref().map_or_else(
+            || "Verification command exited 0".to_string(),
+            |cmd| format!("Verified with `{cmd}`"),
+        );
+        return PlainCheck {
+            id: "tests".to_string(),
+            label: "Tests and checks passed".to_string(),
+            passed: true,
+            status: "pass".to_string(),
+            detail,
+        };
+    }
+
+    let detail = step.verify_cmd.as_ref().map_or_else(
+        || "No test command configured — not verified".to_string(),
+        |cmd| format!("Not run yet (`{cmd}`) — click Check changes to verify"),
+    );
+    PlainCheck {
+        id: "tests".to_string(),
+        label: "Tests and checks passed".to_string(),
+        passed: false,
+        status: "not_run".to_string(),
+        detail,
+    }
 }
 
 /// Convert a technical `GateVerdict` into 4 plain-English safety checks (plus a 5th `quality`
 /// check when strict/quality rules fail so `!verdict.passed` can never look all-green).
 pub fn humanize_gate_verdict(verdict: &GateVerdict, step: &PlanStep) -> Vec<PlainCheck> {
-    let scope_needles = [
-        "allowed_files",
-        "forbidden_files",
-        "protected vision file",
-        "cannot be modified during a step",
-    ];
-    let rule_needles = [
-        "protected path",
-        "matches a protected",
-        "forbid_import",
-        "forbidden import",
-        "max_complexity",
-        "max complexity",
-        "vision lock",
-        "vision is unlocked",
-        "vision file",
-    ];
-    let dep_needles = ["cycle", "circular"];
-    let test_needles = ["verification", "verify"];
-
-    let matches_any = |low: &str, needles: &[&str]| needles.iter().any(|n| low.contains(n));
-
     let mut scope_hits = Vec::new();
     let mut rule_hits = Vec::new();
     let mut dep_hits = Vec::new();
@@ -537,50 +666,36 @@ pub fn humanize_gate_verdict(verdict: &GateVerdict, step: &PlanStep) -> Vec<Plai
 
     for reason in &verdict.blocking_reasons {
         let low = reason.to_ascii_lowercase();
-        let mut matched = false;
-        if matches_any(&low, &scope_needles) {
+        let (is_scope, is_rules, is_deps, is_tests) = classify_blocking_reason(&low);
+        if is_scope {
             scope_hits.push(reason.clone());
-            matched = true;
         }
-        if matches_any(&low, &rule_needles) {
+        if is_rules {
             rule_hits.push(reason.clone());
-            matched = true;
         }
-        if matches_any(&low, &dep_needles) {
+        if is_deps {
             dep_hits.push(reason.clone());
-            matched = true;
         }
-        if matches_any(&low, &test_needles) {
+        if is_tests {
             test_hits.push(reason.clone());
-            matched = true;
         }
-        if !matched {
+        if !is_scope && !is_rules && !is_deps && !is_tests {
             other_hits.push(reason.clone());
         }
     }
 
-    let test_failed = verdict.verify_exit_code.is_some_and(|c| c != 0) || !test_hits.is_empty();
-    let test_detail = if test_failed {
-        if !test_hits.is_empty() {
-            test_hits.join("; ")
-        } else {
-            format!(
-                "Test command failed (exit code {})",
-                verdict.verify_exit_code.unwrap_or(1)
-            )
-        }
-    } else if let Some(ref cmd) = step.verify_cmd {
-        format!("Verified with `{cmd}`")
-    } else {
-        "No test command configured".to_string()
-    };
+    let status_of = |passed: bool| if passed { "pass" } else { "fail" }.to_string();
+    let scope_ok = scope_hits.is_empty();
+    let rules_ok = rule_hits.is_empty();
+    let deps_ok = dep_hits.is_empty();
 
     let mut checks = vec![
         PlainCheck {
             id: "scope".to_string(),
             label: "Stayed inside approved files".to_string(),
-            passed: scope_hits.is_empty(),
-            detail: if scope_hits.is_empty() {
+            passed: scope_ok,
+            status: status_of(scope_ok),
+            detail: if scope_ok {
                 "All changes stayed within the approved step files.".to_string()
             } else {
                 scope_hits.join("; ")
@@ -589,8 +704,9 @@ pub fn humanize_gate_verdict(verdict: &GateVerdict, step: &PlanStep) -> Vec<Plai
         PlainCheck {
             id: "rules".to_string(),
             label: "Respected project rules".to_string(),
-            passed: rule_hits.is_empty(),
-            detail: if rule_hits.is_empty() {
+            passed: rules_ok,
+            status: status_of(rules_ok),
+            detail: if rules_ok {
                 "No protected files or architecture boundaries were broken.".to_string()
             } else {
                 rule_hits.join("; ")
@@ -599,27 +715,23 @@ pub fn humanize_gate_verdict(verdict: &GateVerdict, step: &PlanStep) -> Vec<Plai
         PlainCheck {
             id: "dependencies".to_string(),
             label: "No circular dependency loops".to_string(),
-            passed: dep_hits.is_empty(),
-            detail: if dep_hits.is_empty() {
+            passed: deps_ok,
+            status: status_of(deps_ok),
+            detail: if deps_ok {
                 "File connections stay clean without new circular loops.".to_string()
             } else {
                 dep_hits.join("; ")
             },
         },
-        PlainCheck {
-            id: "tests".to_string(),
-            label: "Tests and checks passed".to_string(),
-            passed: !test_failed,
-            detail: test_detail,
-        },
+        build_test_plain_check(verdict, step, &test_hits),
     ];
 
-    let all_base_passed = checks.iter().all(|c| c.passed);
-    if !other_hits.is_empty() || (!verdict.passed && all_base_passed) {
+    if !other_hits.is_empty() || (!verdict.passed && !checks.iter().any(|c| c.status == "fail")) {
         checks.push(PlainCheck {
             id: "quality".to_string(),
             label: "Code quality & safety".to_string(),
             passed: false,
+            status: "fail".to_string(),
             detail: if other_hits.is_empty() {
                 "Guardrail check blocked this change — inspect the raw gate details.".to_string()
             } else {
@@ -668,6 +780,40 @@ pub fn propose_steps_from_goal(
     propose_steps_with_focus(repo_root, graph, vision, goal, &[])
 }
 
+fn score_proposal_candidate(
+    graph: &SystemGraph,
+    path: &str,
+    keywords: &[String],
+    safe_pinned: &BTreeSet<String>,
+) -> Option<(usize, String, Vec<String>)> {
+    let path_tokens = tokenize_identifier(path);
+    let syms_tokens: Vec<String> = graph
+        .symbols
+        .get(&PosixPath::new(path))
+        .map(|list| {
+            list.iter()
+                .flat_map(|s| tokenize_identifier(s.qualified_name.as_deref().unwrap_or(&s.name)))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let is_pinned = safe_pinned.contains(path);
+    let mut score = usize::from(is_pinned) * 4;
+    let mut matched_terms = Vec::new();
+    for kw in keywords {
+        let in_path = token_matches_keyword(&path_tokens, kw);
+        let in_sym = token_matches_keyword(&syms_tokens, kw);
+        if in_path || in_sym {
+            matched_terms.push(kw.clone());
+            score += if in_path { 3 } else { 0 } + if in_sym { 2 } else { 0 };
+        }
+    }
+    if is_pinned && matched_terms.is_empty() {
+        matched_terms.push("pinned focus".to_string());
+    }
+    (score > 0).then(|| (score, path.to_string(), matched_terms))
+}
+
 /// Propose 1-3 concrete `Draft` steps prioritizing safe, non-protected pinned focus files.
 pub fn propose_steps_with_focus(
     repo_root: &Path,
@@ -711,38 +857,8 @@ pub fn propose_steps_with_focus(
 
     let mut scored: Vec<(usize, String, Vec<String>)> = non_protected
         .iter()
-        .filter_map(|path| {
-            let path_tokens = tokenize_identifier(path);
-            let syms_tokens: Vec<String> = graph
-                .symbols
-                .get(&PosixPath::new(path))
-                .map(|list| {
-                    list.iter()
-                        .flat_map(|s| {
-                            tokenize_identifier(s.qualified_name.as_deref().unwrap_or(&s.name))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-
-            let is_pinned = safe_pinned.contains(path);
-            let mut score = usize::from(is_pinned) * 4;
-            let mut matched_terms = Vec::new();
-            for kw in &keywords {
-                let in_path = token_matches_keyword(&path_tokens, kw);
-                let in_sym = token_matches_keyword(&syms_tokens, kw);
-                if in_path || in_sym {
-                    matched_terms.push(kw.clone());
-                    score += if in_path { 3 } else { 0 } + if in_sym { 2 } else { 0 };
-                }
-            }
-            if is_pinned && matched_terms.is_empty() {
-                matched_terms.push("pinned focus".to_string());
-            }
-            (score > 0).then(|| (score, path.clone(), matched_terms))
-        })
+        .filter_map(|path| score_proposal_candidate(graph, path, &keywords, &safe_pinned))
         .collect();
-
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
     if scored.is_empty() {
@@ -761,14 +877,8 @@ pub fn propose_steps_with_focus(
         }];
     }
 
-    let top: Vec<(String, Vec<String>)> = scored
-        .into_iter()
-        .take(6)
-        .map(|(_, p, terms)| (p, terms))
-        .collect();
-
     let mut by_area: BTreeMap<String, (Vec<String>, BTreeSet<String>)> = BTreeMap::new();
-    for (path, terms) in top {
+    for (_, path, terms) in scored.into_iter().take(6) {
         let area = area_for_path(&path);
         let entry = by_area
             .entry(area)

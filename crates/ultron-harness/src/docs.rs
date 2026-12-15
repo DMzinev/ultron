@@ -346,6 +346,27 @@ fn ensure_safe_subpath(root: &Path, child: &Path) -> Result<()> {
     Ok(())
 }
 
+fn find_closing_tag_end(bytes: &[u8], mut search: usize, tag_bytes: &[u8]) -> Option<usize> {
+    while search < bytes.len() {
+        let rel_close = bytes[search..].iter().position(|&b| b == b'<')?;
+        let close_lt = search + rel_close;
+        let close_after = close_lt + 2 + tag_bytes.len();
+        if bytes.get(close_lt + 1) == Some(&b'/')
+            && close_after <= bytes.len()
+            && bytes[close_lt + 2..close_after].eq_ignore_ascii_case(tag_bytes)
+            && bytes
+                .get(close_after)
+                .is_some_and(|&b| b == b'>' || b.is_ascii_whitespace())
+        {
+            if let Some(rel_gt) = bytes[close_after..].iter().position(|&b| b == b'>') {
+                return Some(close_after + rel_gt + 1);
+            }
+        }
+        search = close_lt + 1;
+    }
+    None
+}
+
 fn strip_tag_blocks_ci(input: &str, tag: &str) -> String {
     let bytes = input.as_bytes();
     let tag_bytes = tag.as_bytes();
@@ -369,42 +390,13 @@ fn strip_tag_blocks_ci(input: &str, tag: &str) -> String {
             pos = lt + 1;
             continue;
         }
-
         let Some(rel_open_gt) = bytes[after_tag..].iter().position(|&b| b == b'>') else {
             out.push_str(&input[pos..lt]);
             break;
         };
         let content_start = after_tag + rel_open_gt + 1;
-
-        let mut search = content_start;
-        let mut closed_end = None;
-        while search < bytes.len() {
-            let Some(rel_close) = bytes[search..].iter().position(|&b| b == b'<') else {
-                break;
-            };
-            let close_lt = search + rel_close;
-            let close_after = close_lt + 2 + tag_bytes.len();
-            if bytes.get(close_lt + 1) == Some(&b'/')
-                && close_after <= bytes.len()
-                && bytes[close_lt + 2..close_after].eq_ignore_ascii_case(tag_bytes)
-                && bytes
-                    .get(close_after)
-                    .is_some_and(|&b| b == b'>' || b.is_ascii_whitespace())
-            {
-                if let Some(rel_gt) = bytes[close_after..].iter().position(|&b| b == b'>') {
-                    closed_end = Some(close_after + rel_gt + 1);
-                    break;
-                }
-            }
-            search = close_lt + 1;
-        }
-
         out.push_str(&input[pos..lt]);
-        if let Some(end) = closed_end {
-            pos = end;
-        } else {
-            pos = content_start;
-        }
+        pos = find_closing_tag_end(bytes, content_start, tag_bytes).unwrap_or(content_start);
     }
     out
 }
@@ -723,6 +715,135 @@ fn write_or_use_cached_doc(
     })
 }
 
+fn convert_inbox_payload(rel: &str, ext: &str, fallback_fmt: String, bytes: &[u8]) -> (String, DocStatus, String) {
+    if matches!(ext, "pdf" | "png" | "jpg" | "jpeg" | "webp") {
+        return (
+            ext.to_string(),
+            DocStatus::NeedsOcr,
+            format!(
+                "# {rel}\n\n> Status: `needs_ocr` (`{ext}` binary/document requires external text/OCR extraction before content slicing).\n"
+            ),
+        );
+    }
+    if matches!(ext, "docx" | "xlsx" | "pptx" | "zip" | "exe" | "dll" | "bin")
+        || bytes.contains(&0)
+    {
+        return (
+            fallback_fmt,
+            DocStatus::UnsupportedBinary,
+            format!(
+                "# {rel}\n\n> Status: `unsupported_binary` (binary or archive payload cannot be converted safely with zero-dep text extraction).\n"
+            ),
+        );
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(text) => {
+            let (fmt, body) = convert_text_to_markdown(rel, ext, text);
+            (fmt, DocStatus::Ok, body)
+        }
+        Err(_) => (
+            fallback_fmt,
+            DocStatus::UnsupportedBinary,
+            format!("# {rel}\n\n> Status: `unsupported_binary` (non-UTF-8 byte stream).\n"),
+        ),
+    }
+}
+
+fn sync_single_inbox_item(
+    docs_dir: &Path,
+    rel: &str,
+    abs_path: &Path,
+    byte_len: u64,
+    slug: &str,
+    skipped_cached: &mut usize,
+    converted_count: &mut usize,
+) -> Result<EmbeddedDocRecord> {
+    let target_doc = docs_dir.join(format!("{slug}.md"));
+    let ext = abs_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    let fallback_fmt = if ext.is_empty() {
+        "binary".to_string()
+    } else {
+        ext.clone()
+    };
+
+    if byte_len > MAX_INBOX_FILE_BYTES {
+        let sha = sha256_hex(format!("too_large:{rel}:{byte_len}").as_bytes());
+        let body = format!(
+            "# {rel}\n\n> Status: `too_large` ({byte_len} bytes exceeds {MAX_INBOX_FILE_BYTES}-byte limit). Split or summarize this file before embedding.\n"
+        );
+        return write_or_use_cached_doc(
+            &target_doc,
+            slug,
+            rel,
+            &sha,
+            &fallback_fmt,
+            DocStatus::TooLarge,
+            byte_len,
+            &body,
+            skipped_cached,
+            converted_count,
+        );
+    }
+
+    let bytes = fs::read(abs_path)?;
+    let sha = sha256_hex(&bytes);
+    if let Some(existing) = parse_existing_doc_record(&target_doc, slug) {
+        if existing.sha256 == sha && existing.source_path == format!(".ultron/inbox/{rel}") {
+            *skipped_cached += 1;
+            return Ok(existing);
+        }
+    }
+
+    let (format, status, body) = convert_inbox_payload(rel, &ext, fallback_fmt, &bytes);
+    write_or_use_cached_doc(
+        &target_doc,
+        slug,
+        rel,
+        &sha,
+        &format,
+        status,
+        byte_len,
+        &body,
+        skipped_cached,
+        converted_count,
+    )
+}
+
+fn prune_stale_docs(docs_dir: &Path, active_doc_files: &HashSet<String>) -> usize {
+    let mut pruned_count = 0usize;
+    let Ok(entries) = fs::read_dir(docs_dir) else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) != Some("md") {
+            continue;
+        }
+        let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if fname.eq_ignore_ascii_case("INDEX.md") || active_doc_files.contains(fname) {
+            continue;
+        }
+        if let Ok(raw) = fs::read_to_string(&p) {
+            if let Some((fm, _)) = split_frontmatter(&raw) {
+                if fm
+                    .get("source")
+                    .is_some_and(|s| s.starts_with(".ultron/inbox/"))
+                    && fs::remove_file(&p).is_ok()
+                {
+                    pruned_count += 1;
+                }
+            }
+        }
+    }
+    pruned_count
+}
+
 /// Synchronize `.ultron/inbox/` into strict frontmatter Markdown files under `.ultron/docs/`.
 pub fn sync_inbox_docs(repo_root: &Path) -> Result<DocsSyncReport> {
     let canonical_root = normalize_repo_root(repo_root);
@@ -752,128 +873,19 @@ pub fn sync_inbox_docs(repo_root: &Path) -> Result<DocsSyncReport> {
     for (rel, abs_path, byte_len) in &inbox_items {
         raw_total_bytes += *byte_len;
         let slug = slug_map.get(rel).expect("slug computed for all items");
-        let doc_filename = format!("{slug}.md");
-        active_doc_files.insert(doc_filename.clone());
-        let target_doc = docs_dir.join(&doc_filename);
-
-        let ext = abs_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase())
-            .unwrap_or_default();
-        let fallback_fmt = if ext.is_empty() {
-            "binary".to_string()
-        } else {
-            ext.clone()
-        };
-
-        if *byte_len > MAX_INBOX_FILE_BYTES {
-            let sha = sha256_hex(format!("too_large:{rel}:{byte_len}").as_bytes());
-            let body = format!(
-                "# {rel}\n\n> Status: `too_large` ({byte_len} bytes exceeds {MAX_INBOX_FILE_BYTES}-byte limit). Split or summarize this file before embedding.\n"
-            );
-            records.push(write_or_use_cached_doc(
-                &target_doc,
-                slug,
-                rel,
-                &sha,
-                &fallback_fmt,
-                DocStatus::TooLarge,
-                *byte_len,
-                &body,
-                &mut skipped_cached,
-                &mut converted_count,
-            )?);
-            continue;
-        }
-
-        let bytes = fs::read(abs_path)?;
-        let sha = sha256_hex(&bytes);
-        if let Some(existing) = parse_existing_doc_record(&target_doc, slug) {
-            if existing.sha256 == sha && existing.source_path == format!(".ultron/inbox/{rel}") {
-                skipped_cached += 1;
-                records.push(existing);
-                continue;
-            }
-        }
-
-        let (format, status, body) = if matches!(ext.as_str(), "pdf" | "png" | "jpg" | "jpeg" | "webp")
-        {
-            (
-                ext.clone(),
-                DocStatus::NeedsOcr,
-                format!(
-                    "# {rel}\n\n> Status: `needs_ocr` (`{ext}` binary/document requires external text/OCR extraction before content slicing).\n"
-                ),
-            )
-        } else if matches!(ext.as_str(), "docx" | "xlsx" | "pptx" | "zip" | "exe" | "dll" | "bin")
-            || bytes.contains(&0)
-        {
-            (
-                fallback_fmt,
-                DocStatus::UnsupportedBinary,
-                format!(
-                    "# {rel}\n\n> Status: `unsupported_binary` (binary or archive payload cannot be converted safely with zero-dep text extraction).\n"
-                ),
-            )
-        } else {
-            match std::str::from_utf8(&bytes) {
-                Ok(text) => {
-                    let (fmt, body) = convert_text_to_markdown(rel, &ext, text);
-                    (fmt, DocStatus::Ok, body)
-                }
-                Err(_) => (
-                    fallback_fmt,
-                    DocStatus::UnsupportedBinary,
-                    format!(
-                        "# {rel}\n\n> Status: `unsupported_binary` (non-UTF-8 byte stream).\n"
-                    ),
-                ),
-            }
-        };
-
-        records.push(write_or_use_cached_doc(
-            &target_doc,
-            slug,
+        active_doc_files.insert(format!("{slug}.md"));
+        records.push(sync_single_inbox_item(
+            &docs_dir,
             rel,
-            &sha,
-            &format,
-            status,
+            abs_path,
             *byte_len,
-            &body,
+            slug,
             &mut skipped_cached,
             &mut converted_count,
         )?);
     }
 
-    // Prune stale Ultron-managed doc files whose source was removed from `.ultron/inbox/`.
-    let mut pruned_count = 0usize;
-    if let Ok(entries) = fs::read_dir(&docs_dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.extension().and_then(|e| e.to_str()) != Some("md") {
-                continue;
-            }
-            let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if fname.eq_ignore_ascii_case("INDEX.md") || active_doc_files.contains(fname) {
-                continue;
-            }
-            if let Ok(raw) = fs::read_to_string(&p) {
-                if let Some((fm, _)) = split_frontmatter(&raw) {
-                    if fm
-                        .get("source")
-                        .is_some_and(|s| s.starts_with(".ultron/inbox/"))
-                        && fs::remove_file(&p).is_ok()
-                    {
-                        pruned_count += 1;
-                    }
-                }
-            }
-        }
-    }
-
+    let pruned_count = prune_stale_docs(&docs_dir, &active_doc_files);
     records.sort_by(|a, b| a.doc_path.cmp(&b.doc_path));
     let index_path = write_docs_index(&docs_dir, &records)?;
     let md_total_tokens: usize = records.iter().map(|r| r.md_tokens).sum();
@@ -975,6 +987,91 @@ fn split_markdown_sections(body: &str) -> Vec<(Option<String>, String)> {
     sections
 }
 
+fn score_doc_sections_for_file(
+    path: &Path,
+    keywords: &[String],
+    total_doc_tokens: &mut usize,
+    candidates: &mut Vec<(usize, String, String, String, String)>,
+) {
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return;
+    };
+    if stem.eq_ignore_ascii_case("INDEX") {
+        return;
+    }
+    let Ok(raw) = fs::read_to_string(path) else {
+        return;
+    };
+    let Some((fm, body)) = split_frontmatter(&raw) else {
+        return;
+    };
+    if fm.get("status").map(String::as_str) != Some("ok") {
+        return;
+    }
+    *total_doc_tokens += approx_tokens(&body);
+    let source_path = fm.get("source").cloned().unwrap_or_default();
+    let doc_path = format!(".ultron/docs/{stem}.md");
+
+    for (heading_opt, content) in split_markdown_sections(&body) {
+        let heading = heading_opt.unwrap_or_else(|| "Overview".to_string());
+        let heading_low = heading.to_ascii_lowercase();
+        let body_low = content.to_ascii_lowercase();
+        let mut score = 0usize;
+        for kw in keywords {
+            if heading_low.contains(kw) {
+                score += 3;
+            }
+            if body_low.contains(kw) {
+                score += 1;
+            }
+        }
+        if score > 0 {
+            candidates.push((score, doc_path.clone(), source_path.clone(), heading, content));
+        }
+    }
+}
+
+fn pack_slices_to_budget(
+    candidates: Vec<(usize, String, String, String, String)>,
+    max_tokens: usize,
+) -> (Vec<DocSlice>, usize) {
+    let mut slices = Vec::new();
+    let mut used_tokens = 0usize;
+    for (score, doc_path, source_path, heading, content) in candidates {
+        if used_tokens >= max_tokens {
+            break;
+        }
+        let remaining_tokens = max_tokens - used_tokens;
+        let tok = approx_tokens(&content);
+        if tok <= remaining_tokens {
+            used_tokens += tok;
+            slices.push(DocSlice { doc_path, source_path, heading, tokens: tok, score, content });
+            continue;
+        }
+        if remaining_tokens > 0 {
+            let budget_chars = remaining_tokens * 4;
+            let clipped = if budget_chars > 4 {
+                let prefix = truncate_utf8_chars(&content, budget_chars - 4);
+                format!("{}\n...", prefix.trim_end())
+            } else {
+                truncate_utf8_chars(&content, budget_chars)
+            };
+            let clipped_tok = approx_tokens(&clipped);
+            used_tokens += clipped_tok;
+            slices.push(DocSlice {
+                doc_path,
+                source_path,
+                heading,
+                tokens: clipped_tok,
+                score,
+                content: clipped,
+            });
+            break;
+        }
+    }
+    (slices, used_tokens)
+}
+
 /// Extract only the highest-relevance Markdown sections from `.ultron/docs/` within `max_tokens`.
 pub fn slice_docs_for_query(
     repo_root: &Path,
@@ -1000,94 +1097,18 @@ pub fn slice_docs_for_query(
     }
 
     let mut total_doc_tokens = 0usize;
-    let mut candidates: Vec<(usize, String, String, String, String)> = Vec::new();
-
+    let mut candidates = Vec::new();
     let mut files: Vec<PathBuf> = fs::read_dir(&docs_dir)?
         .filter_map(|e| e.ok().map(|entry| entry.path()))
         .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("md"))
         .collect();
     files.sort();
-
     for path in files {
-        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if stem.eq_ignore_ascii_case("INDEX") {
-            continue;
-        }
-        let Ok(raw) = fs::read_to_string(&path) else {
-            continue;
-        };
-        let Some((fm, body)) = split_frontmatter(&raw) else {
-            continue;
-        };
-        if fm.get("status").map(String::as_str) != Some("ok") {
-            continue;
-        }
-        total_doc_tokens += approx_tokens(&body);
-        let source_path = fm.get("source").cloned().unwrap_or_default();
-        let doc_path = format!(".ultron/docs/{stem}.md");
-
-        for (heading_opt, content) in split_markdown_sections(&body) {
-            let heading = heading_opt.unwrap_or_else(|| "Overview".to_string());
-            let heading_low = heading.to_ascii_lowercase();
-            let body_low = content.to_ascii_lowercase();
-            let mut score = 0usize;
-            for kw in &keywords {
-                if heading_low.contains(kw) {
-                    score += 3;
-                }
-                if body_low.contains(kw) {
-                    score += 1;
-                }
-            }
-            if score > 0 {
-                candidates.push((score, doc_path.clone(), source_path.clone(), heading, content));
-            }
-        }
+        score_doc_sections_for_file(&path, &keywords, &mut total_doc_tokens, &mut candidates);
     }
 
     candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.3.cmp(&b.3)));
-
-    let mut slices = Vec::new();
-    let mut used_tokens = 0usize;
-    for (score, doc_path, source_path, heading, content) in candidates {
-        if used_tokens >= max_tokens {
-            break;
-        }
-        let remaining_tokens = max_tokens - used_tokens;
-        let tok = approx_tokens(&content);
-        if tok <= remaining_tokens {
-            used_tokens += tok;
-            slices.push(DocSlice {
-                doc_path,
-                source_path,
-                heading,
-                tokens: tok,
-                score,
-                content,
-            });
-        } else if remaining_tokens > 0 {
-            let budget_chars = remaining_tokens * 4;
-            let clipped = if budget_chars > 4 {
-                let prefix = truncate_utf8_chars(&content, budget_chars - 4);
-                format!("{}\n...", prefix.trim_end())
-            } else {
-                truncate_utf8_chars(&content, budget_chars)
-            };
-            let clipped_tok = approx_tokens(&clipped);
-            used_tokens += clipped_tok;
-            slices.push(DocSlice {
-                doc_path,
-                source_path,
-                heading,
-                tokens: clipped_tok,
-                score,
-                content: clipped,
-            });
-            break;
-        }
-    }
+    let (slices, used_tokens) = pack_slices_to_budget(candidates, max_tokens);
 
     let savings_pct = if total_doc_tokens > 0 && used_tokens <= total_doc_tokens {
         ((total_doc_tokens - used_tokens) as f64 / total_doc_tokens as f64) * 100.0

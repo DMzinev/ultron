@@ -9,23 +9,25 @@
 <body>
   <header class="topbar">
     <div class="brand">
-      <span class="logo">U</span>
+      <span class="logo" aria-hidden="true">U</span>
       <div>
         <div class="title-row">
           <h1>Ultron</h1>
           <span id="repoName" class="repo-name">Loading...</span>
         </div>
-        <div id="repoPath" class="muted small"></div>
+        <div id="repoPath" class="muted small mono"></div>
       </div>
     </div>
     <div class="top-meta">
-      <span id="savingsBadge" class="pill neutral hidden"></span>
-      <button id="lockBadge" type="button" class="pill-btn neutral">Checking rules...</button>
-      <span id="mcpBadge" class="pill neutral">MCP</span>
+      <span id="savingsBadge" class="badge neutral hidden"></span>
+      <button id="lockBadge" type="button" class="ctrl-pill ok" title="Open Rules &amp; Vision settings">Checking rules...</button>
+      <span id="mcpBadge" class="badge neutral">Checking MCP</span>
+      <button id="themeToggleBtn" type="button" class="btn secondary small-btn" title="Switch light / dark theme">Dark theme</button>
       <button id="openRulesBtn" type="button" class="btn secondary small-btn">Rules &amp; MCP</button>
     </div>
   </header>
 
+  <div id="offlineBanner" class="offline-banner hidden" role="alert">Connection lost — Ultron server unreachable. Retrying automatically...</div>
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
   <main class="cockpit">
@@ -33,13 +35,20 @@
       <div class="row between col-head">
         <div>
           <h2>Prompt &amp; Steering</h2>
-          <span class="muted small">Steer Antigravity or API runner with focused context — zero bloat.</span>
+          <span class="muted small">Steer Antigravity or API runner with focused context and explicit scopes.</span>
         </div>
         <button id="clearChatBtn" type="button" class="btn secondary small-btn">Fresh context</button>
       </div>
 
+      <section id="stepQueuePanel" class="step-panel stack hidden" aria-label="Step queue and scope">
+        <div class="row between">
+          <strong class="small muted" id="stepQueueLabel">Steps (0)</strong>
+        </div>
+        <div id="stepQueueBar" class="chip-row"></div>
+        <div id="activeStepCard" class="stack"></div>
+      </section>
+
       <div id="threadList" class="thread-list"></div>
-      <div id="activeStepCard" class="stack"></div>
 
       <form id="promptForm" class="composer">
         <div class="row between">
@@ -56,11 +65,11 @@
 
         <div class="prompt-wrap">
           <textarea id="promptInput" rows="3" placeholder="Tell Ultron what to inspect, challenge, plan, or steer... Type @ to pin a file or drop specs/CSVs/HTML here."></textarea>
-          <div id="atPicker" class="at-picker hidden"></div>
+          <div id="atPicker" class="at-picker hidden" role="listbox" aria-label="Pin repository file"></div>
         </div>
 
         <div class="row between">
-          <span id="dropHint" class="muted small">Drop files anywhere in composer to convert into .ultron/docs/*.md</span>
+          <span id="dropHint" class="muted small">Drop files anywhere in composer · Type @ to pin · Ctrl+Enter to send</span>
           <button id="sendPromptBtn" type="submit" class="btn primary">Propose plan</button>
         </div>
       </form>
@@ -70,7 +79,7 @@
       <section class="card stack">
         <div class="row between">
           <h2>Grounding &amp; Abstraction</h2>
-          <span id="groundingPill" class="pill neutral">Waiting</span>
+          <span id="groundingPill" class="badge neutral">Waiting</span>
         </div>
         <div id="groundingBox" class="small muted">Type a goal or pin files to measure concreteness and blast radius.</div>
         <label class="toggle-row">
@@ -82,24 +91,26 @@
       <section class="card stack">
         <div class="row between">
           <h2>Focus Context <span class="muted small">(Read-Only)</span></h2>
-          <span id="focusCount" class="pill neutral">0 pinned</span>
+          <span id="focusCount" class="badge neutral">0 pinned</span>
         </div>
         <div id="pinnedChips" class="chip-row"></div>
         <input id="fileFilterInput" type="search" placeholder="Filter repo files to pin or inspect...">
+        <div id="repoFilesMeta" class="row between small muted"></div>
         <div id="repoFilesList" class="file-list"></div>
-        <div>
+        <div class="stack tight-gap">
           <h3>Local Docs (.ultron/docs)</h3>
-          <div id="docsList" class="stack small"></div>
+          <div id="docsList" class="stack tight-gap small"></div>
         </div>
       </section>
 
       <section class="card stack">
         <div class="row between">
           <h2>Blast Radius &amp; Health</h2>
-          <strong id="healthStat" class="pill neutral">-</strong>
+          <strong id="healthStat" class="badge neutral">-</strong>
         </div>
-        <div id="warningsList" class="stack small"></div>
-        <div id="inspectBox" class="stack small muted">Click any file above to inspect callers, dependencies, and Protect status.</div>
+        <div id="inspectBox" class="inspect-box stack tight-gap small muted">Click any file above to inspect callers, dependencies, and Protect status.</div>
+        <div id="warningsMeta" class="row between small muted"></div>
+        <div id="warningsList" class="stack tight-gap small"></div>
       </section>
     </aside>
   </main>
@@ -139,7 +150,7 @@
             <button id="addForbidBtn" type="button" class="btn secondary small-btn">Block</button>
           </div>
           <strong>AI Assistants (MCP) &amp; Git Hook</strong>
-          <div id="clientsList" class="stack small"></div>
+          <div id="clientsList" class="stack tight-gap small"></div>
           <div class="row between">
             <span id="hookStatusText" class="muted small">Checking hook...</span>
             <button id="toggleHookBtn" type="button" class="btn secondary small-btn">Toggle hook</button>

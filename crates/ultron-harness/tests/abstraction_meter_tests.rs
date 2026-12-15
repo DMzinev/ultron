@@ -270,6 +270,35 @@ fn test_abstraction_meter_clean_vs_over_abstracted_boundaries_and_sprawl() {
     let test_only_rep = analyze_diff_abstraction(root, &graph, test_files_diff, false);
     assert_eq!(test_only_rep.new_files_count, 0);
     assert_eq!(test_only_rep.level, AbstractionLevel::Tight);
+
+    // 6. Probe 4c: Idiomatic TypeScript TypeAlias Props & 3 small Rust new/default/as_str delegates -> Tight
+    let idiomatic_diff = "\
+--- /dev/null
++++ b/src/card.ts
+@@ -0,0 +1,4 @@
++export type CardProps = {
++  title: string;
++  count: number;
++};
+--- /dev/null
++++ b/src/dto.rs
+@@ -0,0 +1,12 @@
++pub struct Badge(String);
++impl Badge {
++    pub fn new(s: &str) -> Self { Self(s.into()) }
++    pub fn as_str(&self) -> &str { self.0.as_str() }
++    pub fn default() -> Self { Self::new(\"ok\") }
++}
+";
+    let idiomatic_rep = analyze_diff_abstraction(root, &graph, idiomatic_diff, false);
+    assert_eq!(
+        idiomatic_rep.level,
+        AbstractionLevel::Tight,
+        "idiomatic TS type / Rust new+default+as_str should stay Tight, got: {:?}",
+        idiomatic_rep.findings
+    );
+    assert_eq!(idiomatic_rep.single_use_abstractions, 0);
+    assert_eq!(idiomatic_rep.passthrough_wrappers, 0);
 }
 
 #[test]

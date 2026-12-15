@@ -97,6 +97,18 @@ fn extract_rust_function(
     ))
 }
 
+fn collect_scoped_use_path(node: Node<'_>, prefix: &[String], source: &[u8]) -> Vec<String> {
+    let mut next_prefix = prefix.to_vec();
+    if let Some(path_node) = node.child_by_field_name("path") {
+        let mut temp = Vec::new();
+        collect_use_paths(path_node, &[], source, &mut temp);
+        if let Some(segs) = temp.into_iter().next() {
+            next_prefix.extend(segs);
+        }
+    }
+    next_prefix
+}
+
 fn collect_use_paths(node: Node<'_>, prefix: &[String], source: &[u8], out: &mut Vec<Vec<String>>) {
     match node.kind() {
         "identifier" | "crate" | "super" | "metavariable" => {
@@ -113,19 +125,11 @@ fn collect_use_paths(node: Node<'_>, prefix: &[String], source: &[u8], out: &mut
             if prefix.is_empty() {
                 out.push(vec!["self".to_string()]);
             } else {
-                // `use crate::foo::{self, Bar}` -> `self` means `crate::foo` itself.
                 out.push(prefix.to_vec());
             }
         }
         "scoped_identifier" => {
-            let mut next_prefix = prefix.to_vec();
-            if let Some(path_node) = node.child_by_field_name("path") {
-                let mut temp = Vec::new();
-                collect_use_paths(path_node, &[], source, &mut temp);
-                if let Some(segs) = temp.into_iter().next() {
-                    next_prefix.extend(segs);
-                }
-            }
+            let next_prefix = collect_scoped_use_path(node, prefix, source);
             if let Some(name_node) = node.child_by_field_name("name") {
                 collect_use_paths(name_node, &next_prefix, source, out);
             } else if !next_prefix.is_empty() {
@@ -133,24 +137,15 @@ fn collect_use_paths(node: Node<'_>, prefix: &[String], source: &[u8], out: &mut
             }
         }
         "scoped_use_list" => {
-            let mut next_prefix = prefix.to_vec();
-            if let Some(path_node) = node.child_by_field_name("path") {
-                let mut temp = Vec::new();
-                collect_use_paths(path_node, &[], source, &mut temp);
-                if let Some(segs) = temp.into_iter().next() {
-                    next_prefix.extend(segs);
-                }
-            }
+            let next_prefix = collect_scoped_use_path(node, prefix, source);
             if let Some(list_node) = node.child_by_field_name("list") {
                 collect_use_paths(list_node, &next_prefix, source, out);
             }
         }
         "use_list" => {
             let mut cursor = node.walk();
-            for child in node.children(&mut cursor) {
-                if child.is_named() {
-                    collect_use_paths(child, prefix, source, out);
-                }
+            for child in node.children(&mut cursor).filter(|c| c.is_named()) {
+                collect_use_paths(child, prefix, source, out);
             }
         }
         "use_as_clause" => {
@@ -161,11 +156,9 @@ fn collect_use_paths(node: Node<'_>, prefix: &[String], source: &[u8], out: &mut
         "use_wildcard" => {
             let mut cursor = node.walk();
             let mut had_inner = false;
-            for child in node.children(&mut cursor) {
-                if child.is_named() {
-                    had_inner = true;
-                    collect_use_paths(child, prefix, source, out);
-                }
+            for child in node.children(&mut cursor).filter(|c| c.is_named()) {
+                had_inner = true;
+                collect_use_paths(child, prefix, source, out);
             }
             if !had_inner && !prefix.is_empty() {
                 out.push(prefix.to_vec());
@@ -212,6 +205,95 @@ pub(crate) fn extract_rust_block(
     extract_rust_block_at_depth(path, container, 0, source, symbols, edges);
 }
 
+fn extract_rust_impl_item(
+    path: &PosixPath,
+    node: Node<'_>,
+    source: &[u8],
+    symbols: &mut Vec<SymbolRecord>,
+) {
+    let impl_type = field_text(node, "type", source)
+        .map(|t| t.split('<').next().unwrap_or(&t).trim().to_string());
+    let Some(body) = node.child_by_field_name("body") else {
+        return;
+    };
+    let mut body_cursor = body.walk();
+    for member in body.children(&mut body_cursor) {
+        if member.kind() == "function_item" {
+            let qname = impl_type
+                .as_deref()
+                .and_then(|ty| field_text(member, "name", source).map(|n| format!("{ty}.{n}")));
+            if let Some(sym) =
+                extract_rust_function(path, member, SymbolKind::Method, qname, source)
+            {
+                symbols.push(sym);
+            }
+        }
+    }
+}
+
+fn extract_rust_use_declaration(
+    path: &PosixPath,
+    node: Node<'_>,
+    inline_mod_depth: usize,
+    barrel: bool,
+    crate_root: bool,
+    declared_mods: &HashSet<String>,
+    source: &[u8],
+    edges: &mut Vec<DependencyEdge>,
+) {
+    let Some(arg) = node.child_by_field_name("argument") else {
+        return;
+    };
+    let is_pub_use = has_child_kind(node, "visibility_modifier");
+    let mut paths = Vec::new();
+    collect_use_paths(arg, &[], source, &mut paths);
+
+    for mut segs in paths {
+        if segs.is_empty() {
+            continue;
+        }
+        let super_count = segs.iter().take_while(|s| s.as_str() == "super").count();
+        if super_count > 0 {
+            if super_count <= inline_mod_depth {
+                continue;
+            }
+            segs = segs.into_iter().skip(inline_mod_depth).collect();
+        } else if inline_mod_depth > 0 && segs.first().is_some_and(|s| s.as_str() == "self") {
+            continue;
+        }
+
+        if inline_mod_depth == 0
+            && barrel
+            && is_pub_use
+            && is_child_reexport(&segs, declared_mods, crate_root)
+        {
+            continue;
+        }
+
+        edges.push(DependencyEdge::new(
+            path.clone(),
+            PosixPath::new(segs.join("/")),
+            EdgeKind::Imports,
+        ));
+    }
+}
+
+fn collect_declared_mods(container: Node<'_>, inline_mod_depth: usize, source: &[u8]) -> HashSet<String> {
+    let mut declared_mods = HashSet::new();
+    if inline_mod_depth != 0 {
+        return declared_mods;
+    }
+    let mut scan_cursor = container.walk();
+    for child in container.children(&mut scan_cursor) {
+        if child.kind() == "mod_item" && child.child_by_field_name("body").is_none() {
+            if let Some(name) = field_text(child, "name", source) {
+                declared_mods.insert(name);
+            }
+        }
+    }
+    declared_mods
+}
+
 fn extract_rust_block_at_depth(
     path: &PosixPath,
     container: Node<'_>,
@@ -220,18 +302,7 @@ fn extract_rust_block_at_depth(
     symbols: &mut Vec<SymbolRecord>,
     edges: &mut Vec<DependencyEdge>,
 ) {
-    let mut declared_mods = HashSet::new();
-    if inline_mod_depth == 0 {
-        let mut scan_cursor = container.walk();
-        for child in container.children(&mut scan_cursor) {
-            if child.kind() == "mod_item" && child.child_by_field_name("body").is_none() {
-                if let Some(name) = field_text(child, "name", source) {
-                    declared_mods.insert(name);
-                }
-            }
-        }
-    }
-
+    let declared_mods = collect_declared_mods(container, inline_mod_depth, source);
     let barrel = is_barrel_file(path);
     let crate_root = is_crate_root_file(path);
 
@@ -256,29 +327,7 @@ fn extract_rust_block_at_depth(
                     symbols.push(build_type_symbol(path, child, name, kind, is_pub));
                 }
             }
-            "impl_item" => {
-                let impl_type = field_text(child, "type", source)
-                    .map(|t| t.split('<').next().unwrap_or(&t).trim().to_string());
-                if let Some(body) = child.child_by_field_name("body") {
-                    let mut body_cursor = body.walk();
-                    for member in body.children(&mut body_cursor) {
-                        if member.kind() == "function_item" {
-                            let qname = impl_type.as_deref().and_then(|ty| {
-                                field_text(member, "name", source).map(|n| format!("{ty}.{n}"))
-                            });
-                            if let Some(sym) = extract_rust_function(
-                                path,
-                                member,
-                                SymbolKind::Method,
-                                qname,
-                                source,
-                            ) {
-                                symbols.push(sym);
-                            }
-                        }
-                    }
-                }
-            }
+            "impl_item" => extract_rust_impl_item(path, child, source, symbols),
             "mod_item" => {
                 if let Some(body) = child.child_by_field_name("body") {
                     extract_rust_block_at_depth(
@@ -291,47 +340,16 @@ fn extract_rust_block_at_depth(
                     );
                 }
             }
-            "use_declaration" => {
-                let Some(arg) = child.child_by_field_name("argument") else {
-                    continue;
-                };
-                let is_pub_use = has_child_kind(child, "visibility_modifier");
-                let mut paths = Vec::new();
-                collect_use_paths(arg, &[], source, &mut paths);
-
-                for mut segs in paths {
-                    if segs.is_empty() {
-                        continue;
-                    }
-
-                    // Unwind `super::` hops through inline `mod` nesting first.
-                    let super_count = segs.iter().take_while(|s| s.as_str() == "super").count();
-                    if super_count > 0 {
-                        if super_count <= inline_mod_depth {
-                            continue;
-                        }
-                        segs = segs.into_iter().skip(inline_mod_depth).collect();
-                    } else if inline_mod_depth > 0
-                        && segs.first().is_some_and(|s| s.as_str() == "self")
-                    {
-                        continue;
-                    }
-
-                    if inline_mod_depth == 0
-                        && barrel
-                        && is_pub_use
-                        && is_child_reexport(&segs, &declared_mods, crate_root)
-                    {
-                        continue;
-                    }
-
-                    edges.push(DependencyEdge::new(
-                        path.clone(),
-                        PosixPath::new(segs.join("/")),
-                        EdgeKind::Imports,
-                    ));
-                }
-            }
+            "use_declaration" => extract_rust_use_declaration(
+                path,
+                child,
+                inline_mod_depth,
+                barrel,
+                crate_root,
+                &declared_mods,
+                source,
+                edges,
+            ),
             _ => {}
         }
     }

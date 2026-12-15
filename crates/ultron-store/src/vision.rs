@@ -32,6 +32,53 @@ pub fn hash_vision_markdown(md: &str) -> String {
     out
 }
 
+fn heading_to_section(heading: &str) -> (Section, bool) {
+    match heading.trim().to_ascii_lowercase().as_str() {
+        "vision" => (Section::Vision, true),
+        "goals" => (Section::Goals, false),
+        "non-goals" | "non goals" => (Section::NonGoals, false),
+        "key decisions" | "decisions" => (Section::Decisions, false),
+        "structural rules" | "rules" => (Section::Rules, false),
+        _ => (Section::None, false),
+    }
+}
+
+fn push_section_line(
+    section: Section,
+    trimmed: &str,
+    vision_lines: &mut Vec<String>,
+    goals: &mut Vec<String>,
+    non_goals: &mut Vec<String>,
+    decisions: &mut Vec<String>,
+    rules: &mut Vec<StructuralRule>,
+) -> Result<()> {
+    match section {
+        Section::None => {}
+        Section::Vision => vision_lines.push(trimmed.to_string()),
+        Section::Goals => {
+            if let Some(item) = parse_list_item(trimmed) {
+                goals.push(item);
+            }
+        }
+        Section::NonGoals => {
+            if let Some(item) = parse_list_item(trimmed) {
+                non_goals.push(item);
+            }
+        }
+        Section::Decisions => {
+            if let Some(item) = parse_list_item(trimmed) {
+                decisions.push(item);
+            }
+        }
+        Section::Rules => {
+            if let Some(item) = parse_list_item(trimmed) {
+                rules.push(parse_structural_rule(&item)?);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Parse `.ultron/vision.md` into a `VisionDoc`.
 pub fn parse_vision_markdown(md: &str) -> Result<VisionDoc> {
     if md.trim().is_empty() {
@@ -51,51 +98,23 @@ pub fn parse_vision_markdown(md: &str) -> Result<VisionDoc> {
     for raw_line in md.lines() {
         let trimmed = raw_line.trim();
         if let Some(heading) = trimmed.strip_prefix("## ") {
-            let key = heading.trim().to_ascii_lowercase();
-            section = match key.as_str() {
-                "vision" => {
-                    saw_vision_heading = true;
-                    Section::Vision
-                }
-                "goals" => Section::Goals,
-                "non-goals" | "non goals" => Section::NonGoals,
-                "key decisions" | "decisions" => Section::Decisions,
-                "structural rules" | "rules" => Section::Rules,
-                _ => Section::None,
-            };
+            let (next_sec, is_vision) = heading_to_section(heading);
+            section = next_sec;
+            saw_vision_heading |= is_vision;
             continue;
         }
-
         if trimmed.starts_with("# ") && section == Section::None {
             continue;
         }
-
-        match section {
-            Section::None => {}
-            Section::Vision => {
-                vision_lines.push(trimmed.to_string());
-            }
-            Section::Goals => {
-                if let Some(item) = parse_list_item(trimmed) {
-                    goals.push(item);
-                }
-            }
-            Section::NonGoals => {
-                if let Some(item) = parse_list_item(trimmed) {
-                    non_goals.push(item);
-                }
-            }
-            Section::Decisions => {
-                if let Some(item) = parse_list_item(trimmed) {
-                    decisions.push(item);
-                }
-            }
-            Section::Rules => {
-                if let Some(item) = parse_list_item(trimmed) {
-                    rules.push(parse_structural_rule(&item)?);
-                }
-            }
-        }
+        push_section_line(
+            section,
+            trimmed,
+            &mut vision_lines,
+            &mut goals,
+            &mut non_goals,
+            &mut decisions,
+            &mut rules,
+        )?;
     }
 
     let summary = vision_lines.join("\n").trim().to_string();

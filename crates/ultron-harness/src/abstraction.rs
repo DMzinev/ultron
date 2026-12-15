@@ -1,48 +1,20 @@
-//! Deterministic Goal Grounding & Code Abstraction / Indirection Analyzer (zero extra LLM calls).
+//! Deterministic Code Abstraction & Indirection Analyzer (zero extra LLM calls).
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use globset::GlobSet;
 use serde::{Deserialize, Serialize};
 use ultron_core::{
-    calculate_blast_radius, detect_cycles, DependencyEdge, EdgeKind, Language, PosixPath,
-    StructuralRule, SymbolKind, SymbolRecord, SystemGraph, VisionDoc,
+    detect_cycles, DependencyEdge, EdgeKind, Language, PosixPath, SymbolKind, SymbolRecord,
+    SystemGraph,
 };
 use ultron_parser::{parse_source, CrossFileResolver};
 
-use crate::context::{
-    compile_glob_set, detect_verify_command, extract_positive_keywords, has_glob_meta,
-    token_matches_keyword, tokenize_identifier,
-};
 use crate::diff::{
     apply_patch_in_memory, clear_outgoing_edges, extract_file_patch, is_file_deleted_in_diff,
     is_supported_ast_language, load_head_file_content, parse_unified_diff,
 };
-use crate::docs::slice_docs_for_query;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GroundingLevel {
-    Concrete,
-    NeedsFocus,
-    TooAbstract,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GoalGroundingReport {
-    pub level: GroundingLevel,
-    pub score: u8,
-    pub label: String,
-    pub pinned_files: Vec<String>,
-    pub suggested_files: Vec<String>,
-    pub matched_symbols: Vec<String>,
-    pub matched_docs: Vec<String>,
-    pub has_verify_cmd: bool,
-    pub blast_radius_files: usize,
-    pub reasons: Vec<String>,
-    pub recommendation: String,
-}
+pub use crate::grounding::{evaluate_goal_grounding, GoalGroundingReport, GroundingLevel};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -75,274 +47,7 @@ pub struct DiffAbstractionReport {
     pub flatten_prompt: Option<String>,
 }
 
-fn protected_glob_set(vision: &VisionDoc) -> GlobSet {
-    let patterns: Vec<String> = vision
-        .rules
-        .iter()
-        .filter_map(|r| match r {
-            StructuralRule::ProtectedPath(g) => Some(g.clone()),
-            _ => None,
-        })
-        .collect();
-    compile_glob_set(&patterns).unwrap_or_else(|_| GlobSet::empty())
-}
-
-/// Evaluate deterministically whether a goal + context pin/scope is grounded in real code & checks.
-pub fn evaluate_goal_grounding(
-    repo_root: &Path,
-    graph: &SystemGraph,
-    vision: &VisionDoc,
-    goal: &str,
-    pinned_files: &[String],
-    allowed_files: &[String],
-    verify_cmd: Option<&str>,
-) -> GoalGroundingReport {
-    let trimmed_goal = goal.trim();
-    let norm_pins: Vec<String> = pinned_files
-        .iter()
-        .map(|p| PosixPath::new(p.trim()).as_str().to_string())
-        .filter(|p| !p.is_empty())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    let has_verify_cmd = verify_cmd
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .is_some()
-        || detect_verify_command(repo_root).is_some();
-
-    if trimmed_goal.is_empty() {
-        return GoalGroundingReport {
-            level: GroundingLevel::TooAbstract,
-            score: 0,
-            label: "Too Abstract".to_string(),
-            pinned_files: norm_pins,
-            suggested_files: Vec::new(),
-            matched_symbols: Vec::new(),
-            matched_docs: Vec::new(),
-            has_verify_cmd,
-            blast_radius_files: 0,
-            reasons: vec!["Describe a concrete bug, feature, or target file first.".to_string()],
-            recommendation:
-                "Use Challenge (Read-Only) or pin 1-2 relevant files before asking AI to write code."
-                    .to_string(),
-        };
-    }
-
-    let protected_set = protected_glob_set(vision);
-    let mut has_wildcard_only = false;
-    let mut has_concrete_allowed = false;
-    let mut protected_overlap = false;
-    let mut anchored_set: BTreeSet<PosixPath> = BTreeSet::new();
-
-    for raw in allowed_files {
-        let s = PosixPath::new(raw.trim()).as_str().to_string();
-        if s.is_empty() {
-            continue;
-        }
-        if protected_set.is_match(&s) {
-            protected_overlap = true;
-        }
-        if has_glob_meta(&s) {
-            has_wildcard_only = true;
-        } else {
-            let p = PosixPath::new(&s);
-            if graph.files.contains_key(&p) {
-                has_concrete_allowed = true;
-                anchored_set.insert(p);
-            }
-        }
-    }
-    if has_concrete_allowed {
-        has_wildcard_only = false;
-    }
-
-    for pin in &norm_pins {
-        if !has_glob_meta(pin) {
-            let p = PosixPath::new(pin);
-            if graph.files.contains_key(&p) {
-                anchored_set.insert(p);
-            }
-        }
-    }
-
-    let keywords = extract_positive_keywords(trimmed_goal);
-    let mut suggested_scored: Vec<(usize, String)> = Vec::new();
-    for path in graph.files.keys() {
-        if anchored_set.contains(path) || protected_set.is_match(path.as_str()) {
-            continue;
-        }
-        let path_tokens = tokenize_identifier(path.as_str());
-        let sym_tokens: Vec<String> = graph
-            .symbols
-            .get(path)
-            .map(|list| {
-                list.iter()
-                    .flat_map(|s| tokenize_identifier(s.qualified_name.as_deref().unwrap_or(&s.name)))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut hit = 0usize;
-        for kw in &keywords {
-            if token_matches_keyword(&path_tokens, kw) {
-                hit += 3;
-            }
-            if token_matches_keyword(&sym_tokens, kw) {
-                hit += 2;
-            }
-        }
-        if hit > 0 {
-            suggested_scored.push((hit, path.as_str().to_string()));
-        }
-    }
-    suggested_scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    let suggested_files: Vec<String> = suggested_scored.into_iter().take(3).map(|(_, p)| p).collect();
-
-    let mut matched_symbols = BTreeSet::new();
-    let sym_scan_files: Vec<PosixPath> = if !anchored_set.is_empty() {
-        anchored_set.iter().cloned().collect()
-    } else {
-        suggested_files.iter().map(PosixPath::new).collect()
-    };
-    for file in &sym_scan_files {
-        if let Some(syms) = graph.symbols.get(file) {
-            for sym in syms {
-                let name = sym.qualified_name.as_deref().unwrap_or(&sym.name);
-                let toks = tokenize_identifier(name);
-                if keywords.iter().any(|kw| token_matches_keyword(&toks, kw)) {
-                    matched_symbols.insert(name.to_string());
-                }
-            }
-        }
-    }
-    let matched_symbols: Vec<String> = matched_symbols.into_iter().take(6).collect();
-
-    let matched_docs: Vec<String> = slice_docs_for_query(repo_root, trimmed_goal, 1200)
-        .map(|r| {
-            r.slices
-                .into_iter()
-                .map(|s| s.doc_path)
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let mut blast_set: BTreeSet<PosixPath> = BTreeSet::new();
-    for file in &anchored_set {
-        let br = calculate_blast_radius(graph, file);
-        blast_set.extend(br.transitive_callers);
-    }
-    let blast_radius_files = blast_set.len();
-
-    let mut reasons = Vec::new();
-    if anchored_set.is_empty() {
-        reasons.push("No concrete repository files are pinned or scoped yet.".to_string());
-    } else {
-        reasons.push(format!(
-            "Anchored to {} concrete repo file(s).",
-            anchored_set.len()
-        ));
-    }
-    if has_wildcard_only {
-        reasons.push(
-            "Scope uses catch-all wildcard globs (`*`/`**`) instead of exact files.".to_string(),
-        );
-    }
-    if protected_overlap {
-        reasons.push("Target scope overlaps a protected path rule.".to_string());
-    }
-    if !has_verify_cmd {
-        reasons.push("No executable test or build check (`verify_cmd`) configured.".to_string());
-    } else {
-        reasons.push("Executable test/build check is attached.".to_string());
-    }
-    if blast_radius_files > 15 {
-        reasons.push(format!(
-            "Wide blast radius: {blast_radius_files} downstream/caller files affected."
-        ));
-    }
-    if !matched_docs.is_empty() {
-        reasons.push(format!(
-            "Grounded by {} local reference doc(s).",
-            matched_docs.len()
-        ));
-    }
-
-    let is_too_abstract = (graph.files.is_empty() && anchored_set.is_empty())
-        || (anchored_set.is_empty() && matched_symbols.is_empty() && matched_docs.is_empty())
-        || (has_wildcard_only && !has_verify_cmd);
-
-    let level = if is_too_abstract {
-        GroundingLevel::TooAbstract
-    } else if !anchored_set.is_empty()
-        && has_verify_cmd
-        && !has_wildcard_only
-        && !protected_overlap
-        && blast_radius_files <= 15
-    {
-        GroundingLevel::Concrete
-    } else {
-        GroundingLevel::NeedsFocus
-    };
-
-    let mut score_val: i32 = 0;
-    if !anchored_set.is_empty() {
-        score_val += 40;
-    } else if !suggested_files.is_empty() {
-        score_val += 15;
-    }
-    if has_verify_cmd {
-        score_val += 25;
-    }
-    if !matched_symbols.is_empty() || !matched_docs.is_empty() {
-        score_val += 15;
-    }
-    if !has_wildcard_only {
-        score_val += 10;
-    }
-    if !protected_overlap && blast_radius_files <= 15 {
-        score_val += 10;
-    }
-    let score = score_val.clamp(0, 100) as u8;
-
-    let (label, recommendation) = match level {
-        GroundingLevel::Concrete => (
-            "Concrete & Focused",
-            "Tightly grounded in real files and checks — ready for Plan or Build.",
-        ),
-        GroundingLevel::NeedsFocus => (
-            "Needs Focus",
-            if !suggested_files.is_empty() {
-                "Pin the suggested focus file(s) so the agent stays anchored before editing."
-            } else if !has_verify_cmd {
-                "Add a test command so changes are verified automatically."
-            } else {
-                "Tighten wildcard scope or clear protected overlaps before building."
-            },
-        ),
-        GroundingLevel::TooAbstract => (
-            "Too Abstract",
-            "Run Challenge (Read-Only) to nail down exact files & constraints before coding.",
-        ),
-    };
-
-    GoalGroundingReport {
-        level,
-        score,
-        label: label.to_string(),
-        pinned_files: norm_pins,
-        suggested_files,
-        matched_symbols,
-        matched_docs,
-        has_verify_cmd,
-        blast_radius_files,
-        reasons,
-        recommendation: recommendation.to_string(),
-    }
-}
-
-fn is_test_path(file: &PosixPath) -> bool {
+pub(crate) fn is_test_path(file: &PosixPath) -> bool {
     let low = file.as_str().to_ascii_lowercase();
     low.split('/').any(|seg| matches!(seg, "tests" | "test" | "__tests__" | "spec"))
         || low.contains(".test.")
@@ -475,6 +180,37 @@ fn is_single_delegating_call(stmt: &str) -> bool {
     )
 }
 
+fn is_exempt_boilerplate_fn(sym_name: &str, body_joined: &str) -> bool {
+    let base_name = sym_name.rsplit("::").next().unwrap_or(sym_name);
+    if matches!(
+        base_name,
+        "new"
+            | "default"
+            | "from"
+            | "try_from"
+            | "into"
+            | "clone"
+            | "fmt"
+            | "as_str"
+            | "as_ref"
+            | "len"
+            | "is_empty"
+            | "deref"
+            | "drop"
+    ) {
+        return true;
+    }
+    let cleaned = body_joined
+        .trim()
+        .trim_start_matches("return ")
+        .trim_end_matches(';')
+        .trim();
+    cleaned.starts_with("Ok(")
+        || cleaned.starts_with("Err(")
+        || cleaned.starts_with("Some(")
+        || cleaned.starts_with("Self(")
+}
+
 fn is_passthrough_wrapper_fn(
     file: &PosixPath,
     sym: &SymbolRecord,
@@ -489,10 +225,10 @@ fn is_passthrough_wrapper_fn(
         return false;
     }
     let raw = symbol_slice(source, sym);
-    if raw.is_empty() {
-        return false;
-    }
-    let Some(body) = extract_function_body(&raw, lang) else {
+    let Some(body) = (!raw.is_empty())
+        .then(|| extract_function_body(&raw, lang))
+        .flatten()
+    else {
         return false;
     };
     let non_empty_lines: Vec<&str> = body
@@ -510,11 +246,465 @@ fn is_passthrough_wrapper_fn(
         return false;
     }
     let joined = non_empty_lines.join(" ");
-    let semi_count = joined.matches(';').count();
-    if semi_count > 1 {
+    if joined.matches(';').count() > 1 || is_exempt_boilerplate_fn(&sym.name, &joined) {
         return false;
     }
     is_single_delegating_call(&joined)
+}
+
+pub(crate) struct PatchedAstFile {
+    pub file: PosixPath,
+    pub lang: Language,
+    pub base_syms: Vec<SymbolRecord>,
+    pub base_edges: Vec<DependencyEdge>,
+    pub new_src: String,
+    pub new_syms: Vec<SymbolRecord>,
+    pub new_edges: Vec<DependencyEdge>,
+}
+
+fn parse_into_graph(
+    target_graph: &mut SystemGraph,
+    file: &PosixPath,
+    src: &str,
+    lang: Language,
+) -> (Vec<SymbolRecord>, Vec<DependencyEdge>) {
+    if src.is_empty() {
+        clear_outgoing_edges(target_graph, file);
+        target_graph.symbols.remove(file);
+        target_graph.files.remove(file);
+        return (Vec::new(), Vec::new());
+    }
+    match parse_source(file, src, lang) {
+        Ok(ext) => {
+            clear_outgoing_edges(target_graph, file);
+            target_graph.add_file(ext.record);
+            target_graph.symbols.insert(file.clone(), ext.symbols.clone());
+            (ext.symbols, ext.edges)
+        }
+        Err(_) => (Vec::new(), Vec::new()),
+    }
+}
+
+fn resolve_file_diff_texts(
+    patch: Option<&str>,
+    deleted: bool,
+    diff_already_applied: bool,
+    has_head: bool,
+    head_src: Option<String>,
+    disk_src: Option<String>,
+) -> (bool, String, String) {
+    let is_added = !deleted
+        && (patch.is_some_and(|p| p.contains("--- /dev/null") || p.contains("--- dev/null"))
+            || (diff_already_applied && has_head && head_src.is_none())
+            || (!diff_already_applied && disk_src.is_none()));
+    let base_src = if is_added {
+        String::new()
+    } else if diff_already_applied {
+        head_src.unwrap_or_default()
+    } else {
+        disk_src.clone().unwrap_or_default()
+    };
+    let new_src = if deleted {
+        String::new()
+    } else if diff_already_applied {
+        disk_src.unwrap_or_default()
+    } else if let Some(p) = patch {
+        apply_patch_in_memory(&base_src, p).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    (is_added, base_src, new_src)
+}
+
+fn process_single_patched_file(
+    repo_root: &Path,
+    graph: &SystemGraph,
+    diff_text: &str,
+    file: &PosixPath,
+    diff_already_applied: bool,
+    has_head: bool,
+    working_base_graph: &mut SystemGraph,
+    working_new_graph: &mut SystemGraph,
+) -> (Option<PatchedAstFile>, Option<(String, usize)>) {
+    let lang = file
+        .extension()
+        .map(Language::from_extension)
+        .unwrap_or(Language::Unknown);
+    let deleted = is_file_deleted_in_diff(diff_text, file);
+    let patch = extract_file_patch(diff_text, file);
+    if patch.is_none() && !deleted {
+        return (None, None);
+    }
+
+    let head_src = has_head
+        .then(|| load_head_file_content(repo_root, file))
+        .flatten();
+    let disk_src = std::fs::read_to_string(repo_root.join(file.to_path_buf())).ok();
+    let (is_added_file, base_src, new_src) = resolve_file_diff_texts(
+        patch.as_deref(),
+        deleted,
+        diff_already_applied,
+        has_head,
+        head_src,
+        disk_src,
+    );
+
+    if !deleted && !is_supported_ast_language(lang) {
+        let added = (is_added_file && !is_test_path(file)).then(|| {
+            let count = patch
+                .as_deref()
+                .map(|p| {
+                    p.lines()
+                        .filter(|l| l.starts_with('+') && !l.starts_with("+++ "))
+                        .count()
+                })
+                .unwrap_or(0);
+            (file.as_str().to_string(), count)
+        });
+        return (None, added);
+    }
+
+    let added_meta =
+        (is_added_file && !is_test_path(file)).then(|| (file.as_str().to_string(), new_src.lines().count()));
+
+    let (base_syms, base_edges) = if !base_src.is_empty()
+        || is_added_file
+        || (diff_already_applied && has_head)
+    {
+        parse_into_graph(working_base_graph, file, &base_src, lang)
+    } else {
+        (
+            graph.symbols.get(file).cloned().unwrap_or_default(),
+            Vec::new(),
+        )
+    };
+    let (new_syms, new_edges) = parse_into_graph(working_new_graph, file, &new_src, lang);
+
+    (
+        Some(PatchedAstFile {
+            file: file.clone(),
+            lang,
+            base_syms,
+            base_edges,
+            new_src,
+            new_syms,
+            new_edges,
+        }),
+        added_meta,
+    )
+}
+
+fn collect_patched_ast_files(
+    repo_root: &Path,
+    graph: &SystemGraph,
+    diff_text: &str,
+    touched_files: &[PosixPath],
+    diff_already_applied: bool,
+    has_head: bool,
+    working_base_graph: &mut SystemGraph,
+    working_new_graph: &mut SystemGraph,
+) -> (
+    Vec<PatchedAstFile>,
+    HashMap<PosixPath, String>,
+    Vec<(String, usize)>,
+) {
+    let mut patched_ast_files = Vec::new();
+    let mut patched_src_map = HashMap::new();
+    let mut new_non_test_files = Vec::new();
+
+    for file in touched_files {
+        let (ast_opt, added_opt) = process_single_patched_file(
+            repo_root,
+            graph,
+            diff_text,
+            file,
+            diff_already_applied,
+            has_head,
+            working_base_graph,
+            working_new_graph,
+        );
+        if let Some(meta) = added_opt {
+            new_non_test_files.push(meta);
+        }
+        if let Some(entry) = ast_opt {
+            if !entry.new_src.is_empty() {
+                patched_src_map.insert(entry.file.clone(), entry.new_src.clone());
+            }
+            patched_ast_files.push(entry);
+        }
+    }
+
+    (patched_ast_files, patched_src_map, new_non_test_files)
+}
+
+fn resolve_edges_into(graph: &mut SystemGraph, file: &PosixPath, edges: &[DependencyEdge]) {
+    for edge in edges {
+        if let Some(tgt) = CrossFileResolver::resolve_target(file, &edge.target, graph) {
+            if tgt != *file {
+                graph.add_edge(DependencyEdge::new(file.clone(), tgt, EdgeKind::Imports));
+            }
+        }
+    }
+}
+
+fn collect_neighbor_sources(
+    repo_root: &Path,
+    base_graph: &SystemGraph,
+    new_graph: &SystemGraph,
+    file: &PosixPath,
+    patched_src_map: &HashMap<PosixPath, String>,
+) -> Vec<String> {
+    let mut neighbor_texts = Vec::new();
+    let mut seen = HashSet::new();
+    let neighbors = base_graph
+        .immediate_callers(file)
+        .into_iter()
+        .chain(base_graph.immediate_dependencies(file))
+        .chain(new_graph.immediate_callers(file))
+        .chain(new_graph.immediate_dependencies(file));
+    for n in neighbors {
+        if !patched_src_map.contains_key(&n) && seen.insert(n.clone()) {
+            if let Ok(txt) = std::fs::read_to_string(repo_root.join(n.to_path_buf())) {
+                neighbor_texts.push(txt);
+            }
+        }
+    }
+    neighbor_texts
+}
+
+fn is_candidate_abstraction_symbol(entry: &PatchedAstFile, sym: &SymbolRecord) -> bool {
+    match sym.kind {
+        SymbolKind::Trait | SymbolKind::Interface => true,
+        SymbolKind::Class if entry.lang != Language::Sql => {
+            let block = symbol_slice(&entry.new_src, sym);
+            looks_like_thin_or_abstract_class(&entry.new_syms, sym, &block)
+        }
+        _ => false,
+    }
+}
+
+fn inspect_file_abstraction_findings(
+    entry: &PatchedAstFile,
+    neighbor_texts: &[String],
+    patched_src_map: &HashMap<PosixPath, String>,
+    findings: &mut Vec<AbstractionFinding>,
+    culprits: &mut Vec<String>,
+) -> (usize, usize, i32) {
+    let base_cx: i32 = entry
+        .base_syms
+        .iter()
+        .map(|s| s.cyclomatic_complexity as i32)
+        .sum();
+    let new_cx: i32 = entry
+        .new_syms
+        .iter()
+        .map(|s| s.cyclomatic_complexity as i32)
+        .sum();
+    let base_keys: HashSet<(SymbolKind, String, Option<String>)> = entry
+        .base_syms
+        .iter()
+        .map(|s| (s.kind, s.name.clone(), s.qualified_name.clone()))
+        .collect();
+
+    let mut single_use = 0usize;
+    let mut passthrough = 0usize;
+    for sym in &entry.new_syms {
+        if base_keys.contains(&(sym.kind, sym.name.clone(), sym.qualified_name.clone())) {
+            continue;
+        }
+        if !is_test_path(&entry.file) && is_candidate_abstraction_symbol(entry, sym) {
+            let stripped_self = strip_symbol_span(&entry.new_src, sym);
+            let mut external_uses = count_whole_word_occurrences(&stripped_self, &sym.name);
+            for (other_path, other_src) in patched_src_map {
+                if other_path != &entry.file {
+                    external_uses += count_whole_word_occurrences(other_src, &sym.name);
+                }
+            }
+            for n_txt in neighbor_texts {
+                external_uses += count_whole_word_occurrences(n_txt, &sym.name);
+            }
+            if external_uses <= 1 {
+                single_use += 1;
+                findings.push(AbstractionFinding {
+                    kind: "single_use_abstraction".to_string(),
+                    file: entry.file.as_str().to_string(),
+                    symbol: Some(sym.name.clone()),
+                    detail: format!(
+                        "Added `{}` ({:?}) in `{}` with {} external usage(s)",
+                        sym.name, sym.kind, entry.file, external_uses
+                    ),
+                });
+                culprits.push(format!("{}::{}", entry.file, sym.name));
+            }
+        }
+        if is_passthrough_wrapper_fn(&entry.file, sym, &entry.new_src, entry.lang) {
+            passthrough += 1;
+            let sym_label = sym.qualified_name.as_deref().unwrap_or(&sym.name);
+            findings.push(AbstractionFinding {
+                kind: "passthrough_wrapper".to_string(),
+                file: entry.file.as_str().to_string(),
+                symbol: Some(sym_label.to_string()),
+                detail: format!(
+                    "`{sym_label}` in `{}` is a tiny single-call pass-through wrapper",
+                    entry.file
+                ),
+            });
+            culprits.push(format!("{}::{}", entry.file, sym_label));
+        }
+    }
+    (single_use, passthrough, new_cx - base_cx)
+}
+
+fn classify_and_format_abstraction(
+    single_use_abstractions: usize,
+    passthrough_wrappers: usize,
+    new_files_count: usize,
+    complexity_delta: i32,
+    new_cycles: usize,
+    file_sprawl: bool,
+    net_lines_added: i32,
+    findings: &[AbstractionFinding],
+    culprits: &[String],
+    new_non_test_files: &[(String, usize)],
+) -> (AbstractionLevel, String, String, Option<String>) {
+    let is_over = (single_use_abstractions >= 1
+        && (passthrough_wrappers >= 1 || new_files_count >= 2))
+        || single_use_abstractions >= 2
+        || passthrough_wrappers >= 3
+        || file_sprawl
+        || new_cycles > 0;
+    let level = if is_over {
+        AbstractionLevel::OverAbstracted
+    } else if single_use_abstractions == 1 || passthrough_wrappers >= 1 || complexity_delta >= 10 {
+        AbstractionLevel::Layered
+    } else {
+        AbstractionLevel::Tight
+    };
+    let label = match level {
+        AbstractionLevel::Tight => "Tight & Real",
+        AbstractionLevel::Layered => "Layered",
+        AbstractionLevel::OverAbstracted => "Over-Abstracted",
+    }
+    .to_string();
+
+    let summary = match level {
+        AbstractionLevel::Tight => format!(
+            "Tight, concrete edit ({net_lines_added:+} net lines, {new_files_count} new file(s), 0 speculative layers)."
+        ),
+        AbstractionLevel::Layered => format!(
+            "Adds {single_use_abstractions} new abstraction(s) and {passthrough_wrappers} pass-through wrapper(s) ({net_lines_added:+} net lines)."
+        ),
+        AbstractionLevel::OverAbstracted => {
+            let preview: Vec<String> = findings.iter().take(2).map(|f| f.detail.clone()).collect();
+            format!("Unnecessary indirection detected: {}.", preview.join("; "))
+        }
+    };
+
+    let flatten_prompt = (level != AbstractionLevel::Tight && !findings.is_empty()).then(|| {
+        let targets = if culprits.is_empty() {
+            new_non_test_files
+                .iter()
+                .map(|(f, _)| f.clone())
+                .collect::<Vec<_>>()
+                .join(", ")
+        } else {
+            culprits.join(", ")
+        };
+        format!("Flatten and simplify these indirections directly into concrete code without speculative traits/wrappers: {targets}.")
+    });
+
+    (level, label, summary, flatten_prompt)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn analyze_diff_abstraction_from_parsed(
+    repo_root: &Path,
+    base_graph: &SystemGraph,
+    new_graph: &SystemGraph,
+    patched_ast_files: &[PatchedAstFile],
+    patched_src_map: &HashMap<PosixPath, String>,
+    new_non_test_files: &[(String, usize)],
+    net_lines_added: i32,
+    new_cycles: usize,
+    first_touched: Option<&str>,
+) -> DiffAbstractionReport {
+    let mut single_use_abstractions = 0usize;
+    let mut passthrough_wrappers = 0usize;
+    let mut complexity_delta: i32 = 0;
+    let mut findings: Vec<AbstractionFinding> = Vec::new();
+    let mut culprits: Vec<String> = Vec::new();
+
+    for entry in patched_ast_files {
+        let neighbor_texts = collect_neighbor_sources(
+            repo_root,
+            base_graph,
+            new_graph,
+            &entry.file,
+            patched_src_map,
+        );
+        let (su, pw, cx_d) = inspect_file_abstraction_findings(
+            entry,
+            &neighbor_texts,
+            patched_src_map,
+            &mut findings,
+            &mut culprits,
+        );
+        single_use_abstractions += su;
+        passthrough_wrappers += pw;
+        complexity_delta += cx_d;
+    }
+
+    let new_files_count = new_non_test_files.len();
+    let total_new_file_lines: usize = new_non_test_files.iter().map(|(_, l)| *l).sum();
+    let file_sprawl = new_files_count >= 3 && (total_new_file_lines / new_files_count) < 35;
+    if file_sprawl {
+        let names: Vec<String> = new_non_test_files.iter().map(|(f, _)| f.clone()).collect();
+        findings.push(AbstractionFinding {
+            kind: "file_sprawl".to_string(),
+            file: names.first().cloned().unwrap_or_default(),
+            symbol: None,
+            detail: format!(
+                "Created {new_files_count} small source files (avg {} lines): {}",
+                total_new_file_lines / new_files_count,
+                names.join(", ")
+            ),
+        });
+    }
+    if new_cycles > 0 {
+        findings.push(AbstractionFinding {
+            kind: "circular_dependency".to_string(),
+            file: first_touched.unwrap_or_default().to_string(),
+            symbol: None,
+            detail: format!("Introduced {new_cycles} new circular import loop(s)"),
+        });
+    }
+
+    let (level, label, summary, flatten_prompt) = classify_and_format_abstraction(
+        single_use_abstractions,
+        passthrough_wrappers,
+        new_files_count,
+        complexity_delta,
+        new_cycles,
+        file_sprawl,
+        net_lines_added,
+        &findings,
+        &culprits,
+        new_non_test_files,
+    );
+
+    DiffAbstractionReport {
+        level,
+        label,
+        new_files_count,
+        net_lines_added,
+        single_use_abstractions,
+        passthrough_wrappers,
+        complexity_delta,
+        new_cycles,
+        findings,
+        summary,
+        flatten_prompt,
+    }
 }
 
 /// Analyze how concrete vs. over-abstracted a candidate or applied diff is using pure AST + graph metrics.
@@ -548,365 +738,38 @@ pub fn analyze_diff_abstraction(
         && crate::worktree::run_git(repo_root, &["rev-parse", "--verify", "HEAD"])
             .is_ok_and(|o| o.status.success());
 
-    struct PatchedAstFile {
-        file: PosixPath,
-        lang: Language,
-        base_syms: Vec<SymbolRecord>,
-        base_edges: Vec<DependencyEdge>,
-        new_src: String,
-        new_syms: Vec<SymbolRecord>,
-        new_edges: Vec<DependencyEdge>,
-    }
-
     let mut working_base_graph = graph.clone();
     let mut working_new_graph = graph.clone();
-    let mut patched_ast_files: Vec<PatchedAstFile> = Vec::new();
-    let mut patched_src_map: HashMap<PosixPath, String> = HashMap::new();
-    let mut new_non_test_files: Vec<(String, usize)> = Vec::new();
+    let (patched_ast_files, patched_src_map, new_non_test_files) = collect_patched_ast_files(
+        repo_root,
+        graph,
+        diff_text,
+        &parsed.touched_files,
+        diff_already_applied,
+        has_head,
+        &mut working_base_graph,
+        &mut working_new_graph,
+    );
 
-    for file in &parsed.touched_files {
-        let lang = file
-            .extension()
-            .map(Language::from_extension)
-            .unwrap_or(Language::Unknown);
-        let deleted = is_file_deleted_in_diff(diff_text, file);
-        let patch = extract_file_patch(diff_text, file);
-        if patch.is_none() && !deleted {
-            continue;
-        }
-
-        let head_src = if has_head {
-            load_head_file_content(repo_root, file)
-        } else {
-            None
-        };
-        let disk_src = std::fs::read_to_string(repo_root.join(file.to_path_buf())).ok();
-        let is_added_file = !deleted
-            && (patch
-                .as_deref()
-                .is_some_and(|p| p.contains("--- /dev/null") || p.contains("--- dev/null"))
-                || (diff_already_applied && has_head && head_src.is_none())
-                || (!diff_already_applied && disk_src.is_none()));
-
-        if !deleted && !is_supported_ast_language(lang) {
-            if is_added_file && !is_test_path(file) {
-                let added = patch
-                    .as_deref()
-                    .map(|p| {
-                        p.lines()
-                            .filter(|l| l.starts_with('+') && !l.starts_with("+++ "))
-                            .count()
-                    })
-                    .unwrap_or(0);
-                new_non_test_files.push((file.as_str().to_string(), added));
-            }
-            continue;
-        }
-
-        let base_src = if is_added_file {
-            String::new()
-        } else if diff_already_applied {
-            head_src.unwrap_or_default()
-        } else {
-            disk_src.clone().unwrap_or_default()
-        };
-
-        let new_src = if deleted {
-            String::new()
-        } else if diff_already_applied {
-            disk_src.unwrap_or_default()
-        } else if let Some(ref p) = patch {
-            apply_patch_in_memory(&base_src, p).unwrap_or_default()
-        } else {
-            String::new()
-        };
-
-        if is_added_file && !is_test_path(file) {
-            new_non_test_files.push((file.as_str().to_string(), new_src.lines().count()));
-        }
-
-        let base_extracted = (!base_src.is_empty())
-            .then(|| parse_source(file, &base_src, lang).ok())
-            .flatten();
-        let (base_syms, base_edges) = if let Some(ext) = base_extracted {
-            clear_outgoing_edges(&mut working_base_graph, file);
-            working_base_graph.add_file(ext.record);
-            working_base_graph
-                .symbols
-                .insert(file.clone(), ext.symbols.clone());
-            (ext.symbols, ext.edges)
-        } else if is_added_file || (diff_already_applied && has_head) {
-            clear_outgoing_edges(&mut working_base_graph, file);
-            working_base_graph.symbols.remove(file);
-            working_base_graph.files.remove(file);
-            (Vec::new(), Vec::new())
-        } else {
-            (
-                graph.symbols.get(file).cloned().unwrap_or_default(),
-                Vec::new(),
-            )
-        };
-
-        let (new_syms, new_edges) = if !new_src.is_empty() {
-            match parse_source(file, &new_src, lang) {
-                Ok(ext) => {
-                    clear_outgoing_edges(&mut working_new_graph, file);
-                    working_new_graph.add_file(ext.record);
-                    working_new_graph
-                        .symbols
-                        .insert(file.clone(), ext.symbols.clone());
-                    (ext.symbols, ext.edges)
-                }
-                Err(_) => (Vec::new(), Vec::new()),
-            }
-        } else {
-            clear_outgoing_edges(&mut working_new_graph, file);
-            working_new_graph.symbols.remove(file);
-            working_new_graph.files.remove(file);
-            (Vec::new(), Vec::new())
-        };
-
-        if !new_src.is_empty() {
-            patched_src_map.insert(file.clone(), new_src.clone());
-        }
-        patched_ast_files.push(PatchedAstFile {
-            file: file.clone(),
-            lang,
-            base_syms,
-            base_edges,
-            new_src,
-            new_syms,
-            new_edges,
-        });
-    }
-
-    // Pass 2: resolve edges after all touched files are registered in working graphs.
     for entry in &patched_ast_files {
-        for edge in &entry.base_edges {
-            if let Some(tgt) =
-                CrossFileResolver::resolve_target(&entry.file, &edge.target, &working_base_graph)
-            {
-                if tgt != entry.file {
-                    working_base_graph.add_edge(DependencyEdge::new(
-                        entry.file.clone(),
-                        tgt,
-                        EdgeKind::Imports,
-                    ));
-                }
-            }
-        }
-        for edge in &entry.new_edges {
-            if let Some(tgt) =
-                CrossFileResolver::resolve_target(&entry.file, &edge.target, &working_new_graph)
-            {
-                if tgt != entry.file {
-                    working_new_graph.add_edge(DependencyEdge::new(
-                        entry.file.clone(),
-                        tgt,
-                        EdgeKind::Imports,
-                    ));
-                }
-            }
-        }
+        resolve_edges_into(&mut working_base_graph, &entry.file, &entry.base_edges);
+        resolve_edges_into(&mut working_new_graph, &entry.file, &entry.new_edges);
     }
 
     let base_cycles = detect_cycles(&working_base_graph).len();
     let new_cycles_total = detect_cycles(&working_new_graph).len();
     let new_cycles = new_cycles_total.saturating_sub(base_cycles);
+    let first_touched = parsed.touched_files.first().map(PosixPath::as_str);
 
-    let mut single_use_abstractions = 0usize;
-    let mut passthrough_wrappers = 0usize;
-    let mut complexity_delta: i32 = 0;
-    let mut findings: Vec<AbstractionFinding> = Vec::new();
-    let mut culprits: Vec<String> = Vec::new();
-
-    for entry in &patched_ast_files {
-        let base_cx: i32 = entry
-            .base_syms
-            .iter()
-            .map(|s| s.cyclomatic_complexity as i32)
-            .sum();
-        let new_cx: i32 = entry
-            .new_syms
-            .iter()
-            .map(|s| s.cyclomatic_complexity as i32)
-            .sum();
-        complexity_delta += new_cx - base_cx;
-
-        let base_keys: HashSet<(SymbolKind, String, Option<String>)> = entry
-            .base_syms
-            .iter()
-            .map(|s| (s.kind, s.name.clone(), s.qualified_name.clone()))
-            .collect();
-
-        // Collect external neighbor sources (excluding patched files, already in patched_src_map)
-        let mut neighbor_texts = Vec::new();
-        let mut seen_neighbors = HashSet::new();
-        for n in graph
-            .immediate_callers(&entry.file)
-            .into_iter()
-            .chain(graph.immediate_dependencies(&entry.file))
-        {
-            if !patched_src_map.contains_key(&n) && seen_neighbors.insert(n.clone()) {
-                if let Ok(txt) = std::fs::read_to_string(repo_root.join(n.to_path_buf())) {
-                    neighbor_texts.push(txt);
-                }
-            }
-        }
-
-        for sym in &entry.new_syms {
-            if base_keys.contains(&(sym.kind, sym.name.clone(), sym.qualified_name.clone())) {
-                continue;
-            }
-
-            if !is_test_path(&entry.file) {
-                let is_candidate_abstraction = match sym.kind {
-                    SymbolKind::Trait | SymbolKind::Interface => true,
-                    SymbolKind::TypeAlias => entry.lang == Language::TypeScript,
-                    SymbolKind::Class if entry.lang != Language::Sql => {
-                        let block = symbol_slice(&entry.new_src, sym);
-                        looks_like_thin_or_abstract_class(&entry.new_syms, sym, &block)
-                    }
-                    _ => false,
-                };
-                if is_candidate_abstraction {
-                    let stripped_self = strip_symbol_span(&entry.new_src, sym);
-                    let mut external_uses = count_whole_word_occurrences(&stripped_self, &sym.name);
-                    for (other_path, other_src) in &patched_src_map {
-                        if other_path != &entry.file {
-                            external_uses += count_whole_word_occurrences(other_src, &sym.name);
-                        }
-                    }
-                    for n_txt in &neighbor_texts {
-                        external_uses += count_whole_word_occurrences(n_txt, &sym.name);
-                    }
-                    if external_uses <= 1 {
-                        single_use_abstractions += 1;
-                        let msg = format!(
-                            "Added `{}` ({:?}) in `{}` with {} external usage(s)",
-                            sym.name, sym.kind, entry.file, external_uses
-                        );
-                        findings.push(AbstractionFinding {
-                            kind: "single_use_abstraction".to_string(),
-                            file: entry.file.as_str().to_string(),
-                            symbol: Some(sym.name.clone()),
-                            detail: msg,
-                        });
-                        culprits.push(format!("{}::{}", entry.file, sym.name));
-                    }
-                }
-            }
-
-            if is_passthrough_wrapper_fn(&entry.file, sym, &entry.new_src, entry.lang) {
-                passthrough_wrappers += 1;
-                let sym_label = sym.qualified_name.as_deref().unwrap_or(&sym.name);
-                findings.push(AbstractionFinding {
-                    kind: "passthrough_wrapper".to_string(),
-                    file: entry.file.as_str().to_string(),
-                    symbol: Some(sym_label.to_string()),
-                    detail: format!(
-                        "`{sym_label}` in `{}` is a tiny single-call pass-through wrapper",
-                        entry.file
-                    ),
-                });
-                culprits.push(format!("{}::{}", entry.file, sym_label));
-            }
-        }
-    }
-
-    let new_files_count = new_non_test_files.len();
-    let total_new_file_lines: usize = new_non_test_files.iter().map(|(_, l)| *l).sum();
-    let file_sprawl = new_files_count >= 3 && (total_new_file_lines / new_files_count) < 35;
-    if file_sprawl {
-        let names: Vec<String> = new_non_test_files.iter().map(|(f, _)| f.clone()).collect();
-        findings.push(AbstractionFinding {
-            kind: "file_sprawl".to_string(),
-            file: names.first().cloned().unwrap_or_default(),
-            symbol: None,
-            detail: format!(
-                "Created {new_files_count} small source files (avg {} lines): {}",
-                total_new_file_lines / new_files_count,
-                names.join(", ")
-            ),
-        });
-    }
-    if new_cycles > 0 {
-        findings.push(AbstractionFinding {
-            kind: "circular_dependency".to_string(),
-            file: parsed
-                .touched_files
-                .first()
-                .map(|p| p.as_str().to_string())
-                .unwrap_or_default(),
-            symbol: None,
-            detail: format!("Introduced {new_cycles} new circular import loop(s)"),
-        });
-    }
-
-    let is_over = (single_use_abstractions >= 1
-        && (passthrough_wrappers >= 1 || new_files_count >= 2))
-        || single_use_abstractions >= 2
-        || passthrough_wrappers >= 3
-        || file_sprawl
-        || new_cycles > 0;
-
-    let level = if is_over {
-        AbstractionLevel::OverAbstracted
-    } else if single_use_abstractions == 1 || passthrough_wrappers >= 1 || complexity_delta >= 10 {
-        AbstractionLevel::Layered
-    } else {
-        AbstractionLevel::Tight
-    };
-
-    let label = match level {
-        AbstractionLevel::Tight => "Tight & Real",
-        AbstractionLevel::Layered => "Layered",
-        AbstractionLevel::OverAbstracted => "Over-Abstracted",
-    }
-    .to_string();
-
-    let summary = match level {
-        AbstractionLevel::Tight => format!(
-            "Tight, concrete edit ({net_lines_added:+} net lines, {new_files_count} new file(s), 0 speculative layers)."
-        ),
-        AbstractionLevel::Layered => format!(
-            "Adds {} new abstraction(s) and {} pass-through wrapper(s) ({net_lines_added:+} net lines).",
-            single_use_abstractions, passthrough_wrappers
-        ),
-        AbstractionLevel::OverAbstracted => {
-            let preview: Vec<String> = findings.iter().take(2).map(|f| f.detail.clone()).collect();
-            format!("Unnecessary indirection detected: {}.", preview.join("; "))
-        }
-    };
-
-    let flatten_prompt = if level == AbstractionLevel::Tight || findings.is_empty() {
-        None
-    } else {
-        let targets = if culprits.is_empty() {
-            new_non_test_files
-                .iter()
-                .map(|(f, _)| f.clone())
-                .collect::<Vec<_>>()
-                .join(", ")
-        } else {
-            culprits.join(", ")
-        };
-        Some(format!(
-            "Flatten and simplify these indirections directly into concrete code without speculative traits/wrappers: {targets}."
-        ))
-    };
-
-    DiffAbstractionReport {
-        level,
-        label,
-        new_files_count,
+    analyze_diff_abstraction_from_parsed(
+        repo_root,
+        graph,
+        &working_new_graph,
+        &patched_ast_files,
+        &patched_src_map,
+        &new_non_test_files,
         net_lines_added,
-        single_use_abstractions,
-        passthrough_wrappers,
-        complexity_delta,
         new_cycles,
-        findings,
-        summary,
-        flatten_prompt,
-    }
+        first_touched,
+    )
 }

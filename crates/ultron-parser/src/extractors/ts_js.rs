@@ -192,6 +192,125 @@ fn extract_ts_requires(
     }
 }
 
+fn push_ts_source_edge(
+    path: &PosixPath,
+    node: Node<'_>,
+    source: &[u8],
+    edges: &mut Vec<DependencyEdge>,
+) {
+    if let Some(src_node) = node.child_by_field_name("source") {
+        if let Some(raw) = node_text(src_node, source) {
+            let target = resolve_relative_specifier(path, raw);
+            if !target.as_str().is_empty() {
+                edges.push(DependencyEdge::new(path.clone(), target, EdgeKind::Imports));
+            }
+        }
+    }
+}
+
+fn extract_ts_export(
+    path: &PosixPath,
+    node: Node<'_>,
+    source: &[u8],
+    symbols: &mut Vec<SymbolRecord>,
+    edges: &mut Vec<DependencyEdge>,
+) {
+    push_ts_source_edge(path, node, source, edges);
+    if let Some(decl) = node.child_by_field_name("declaration") {
+        extract_ts_node(path, decl, true, source, symbols, edges);
+        return;
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if matches!(
+            child.kind(),
+            "function_declaration"
+                | "class_declaration"
+                | "lexical_declaration"
+                | "interface_declaration"
+                | "type_alias_declaration"
+                | "enum_declaration"
+        ) {
+            extract_ts_node(path, child, true, source, symbols, edges);
+        }
+    }
+}
+
+fn extract_ts_var_functions(
+    path: &PosixPath,
+    node: Node<'_>,
+    exported: bool,
+    source: &[u8],
+    symbols: &mut Vec<SymbolRecord>,
+) {
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if child.kind() != "variable_declarator" {
+            continue;
+        }
+        let (Some(name), Some(val)) = (
+            field_text(child, "name", source),
+            child.child_by_field_name("value"),
+        ) else {
+            continue;
+        };
+        if matches!(val.kind(), "arrow_function" | "function_expression" | "function") {
+            symbols.push(extract_ts_function(
+                path,
+                val,
+                name,
+                SymbolKind::Function,
+                None,
+                exported,
+                source,
+            ));
+        }
+    }
+}
+
+fn extract_ts_class(
+    path: &PosixPath,
+    node: Node<'_>,
+    exported: bool,
+    source: &[u8],
+    symbols: &mut Vec<SymbolRecord>,
+) {
+    let Some(class_name) = field_text(node, "name", source) else {
+        return;
+    };
+    symbols.push(build_type_symbol(
+        path,
+        node,
+        class_name.clone(),
+        SymbolKind::Class,
+        exported,
+    ));
+    let Some(body) = node.child_by_field_name("body") else {
+        return;
+    };
+    let mut bcursor = body.walk();
+    for member in body.children(&mut bcursor) {
+        if member.kind() != "method_definition" {
+            continue;
+        }
+        let Some(method_name) = field_text(member, "name", source) else {
+            continue;
+        };
+        let is_pub = !is_ts_private(member, source) && exported;
+        let mut sym = extract_ts_function(
+            path,
+            member,
+            method_name.clone(),
+            SymbolKind::Method,
+            Some(format!("{class_name}.{method_name}")),
+            !is_ts_private(member, source),
+            source,
+        );
+        sym.is_exported = is_pub;
+        symbols.push(sym);
+    }
+}
+
 pub(crate) fn extract_ts_node(
     path: &PosixPath,
     node: Node<'_>,
@@ -204,38 +323,7 @@ pub(crate) fn extract_ts_node(
         extract_ts_requires(path, node, source, edges);
     }
     match node.kind() {
-        "export_statement" => {
-            if let Some(src_node) = node.child_by_field_name("source") {
-                if let Some(raw) = node_text(src_node, source) {
-                    let target = resolve_relative_specifier(path, raw);
-                    if !target.as_str().is_empty() {
-                        edges.push(DependencyEdge::new(
-                            path.clone(),
-                            target,
-                            EdgeKind::Imports,
-                        ));
-                    }
-                }
-            }
-            if let Some(decl) = node.child_by_field_name("declaration") {
-                extract_ts_node(path, decl, true, source, symbols, edges);
-            } else {
-                let mut cursor = node.walk();
-                for child in node.children(&mut cursor) {
-                    if matches!(
-                        child.kind(),
-                        "function_declaration"
-                            | "class_declaration"
-                            | "lexical_declaration"
-                            | "interface_declaration"
-                            | "type_alias_declaration"
-                            | "enum_declaration"
-                    ) {
-                        extract_ts_node(path, child, true, source, symbols, edges);
-                    }
-                }
-            }
-        }
+        "export_statement" => extract_ts_export(path, node, source, symbols, edges),
         "function_declaration" => {
             if let Some(name) = field_text(node, "name", source) {
                 symbols.push(extract_ts_function(
@@ -250,63 +338,9 @@ pub(crate) fn extract_ts_node(
             }
         }
         "lexical_declaration" | "variable_declaration" => {
-            let mut cursor = node.walk();
-            for child in node.children(&mut cursor) {
-                if child.kind() == "variable_declarator" {
-                    if let (Some(name), Some(val)) = (
-                        field_text(child, "name", source),
-                        child.child_by_field_name("value"),
-                    ) {
-                        if matches!(
-                            val.kind(),
-                            "arrow_function" | "function_expression" | "function"
-                        ) {
-                            symbols.push(extract_ts_function(
-                                path,
-                                val,
-                                name,
-                                SymbolKind::Function,
-                                None,
-                                exported,
-                                source,
-                            ));
-                        }
-                    }
-                }
-            }
+            extract_ts_var_functions(path, node, exported, source, symbols)
         }
-        "class_declaration" => {
-            if let Some(class_name) = field_text(node, "name", source) {
-                symbols.push(build_type_symbol(
-                    path,
-                    node,
-                    class_name.clone(),
-                    SymbolKind::Class,
-                    exported,
-                ));
-                if let Some(body) = node.child_by_field_name("body") {
-                    let mut bcursor = body.walk();
-                    for member in body.children(&mut bcursor) {
-                        if member.kind() == "method_definition" {
-                            if let Some(method_name) = field_text(member, "name", source) {
-                                let is_pub = !is_ts_private(member, source) && exported;
-                                let mut sym = extract_ts_function(
-                                    path,
-                                    member,
-                                    method_name.clone(),
-                                    SymbolKind::Method,
-                                    Some(format!("{class_name}.{method_name}")),
-                                    !is_ts_private(member, source),
-                                    source,
-                                );
-                                sym.is_exported = is_pub;
-                                symbols.push(sym);
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        "class_declaration" => extract_ts_class(path, node, exported, source, symbols),
         "interface_declaration" | "type_alias_declaration" | "enum_declaration" => {
             if let Some(name) = field_text(node, "name", source) {
                 let kind = match node.kind() {
@@ -317,20 +351,7 @@ pub(crate) fn extract_ts_node(
                 symbols.push(build_type_symbol(path, node, name, kind, exported));
             }
         }
-        "import_statement" => {
-            if let Some(src_node) = node.child_by_field_name("source") {
-                if let Some(raw) = node_text(src_node, source) {
-                    let target = resolve_relative_specifier(path, raw);
-                    if !target.as_str().is_empty() {
-                        edges.push(DependencyEdge::new(
-                            path.clone(),
-                            target,
-                            EdgeKind::Imports,
-                        ));
-                    }
-                }
-            }
-        }
+        "import_statement" => push_ts_source_edge(path, node, source, edges),
         _ => {}
     }
 }

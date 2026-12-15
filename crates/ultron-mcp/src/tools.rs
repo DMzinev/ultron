@@ -3,7 +3,7 @@
 use serde_json::{json, Value};
 use ultron_core::{ExecutionMode, GraphQuery, PlanStep, PosixPath, StepStatus};
 use ultron_harness::{
-    detect_verify_command, evaluate_diff_gate, humanize_gate_verdict, propose_steps_from_goal,
+    detect_verify_command, evaluate_diff_gate, humanize_gate_verdict, propose_steps_with_focus,
     read_target_file_contents, render_packet, step_diff_root, summarize_codebase,
     summarize_diff_changes, GateOptions, HarnessConfig, HarnessWorkspace, PacketFormat,
     WorktreeManager,
@@ -480,7 +480,15 @@ fn handle_propose_plan(args: &Value, ctx: &RepoContext) -> Result<ToolCallResult
         )
     })?;
     let vision = ws.load_vision_or_empty()?;
-    let proposals = propose_steps_from_goal(&ws.repo_root, ctx.graph(), &vision, goal);
+    let pinned_files: Vec<String> = ws
+        .store
+        .list_focus_pins(&ws.repo_id)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| p.kind == "file")
+        .map(|p| p.path)
+        .collect();
+    let proposals = propose_steps_with_focus(&ws.repo_root, ctx.graph(), &vision, goal, &pinned_files);
     let mut created_steps = Vec::with_capacity(proposals.len());
     for prop in &proposals {
         let created = ws.store.create_step(

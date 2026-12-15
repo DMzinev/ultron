@@ -991,4 +991,19 @@ fn test_mcp_focus_pins_doc_slices_and_strict_gate() {
         .unwrap()
         .iter()
         .any(|r| r.as_str().unwrap_or("").contains("Over-abstracted diff")));
+
+    // MCP propose_plan(goal=...) must honor Focus pins stored in SQLite (src/reference.rs)
+    let (plan_err, plan_res) = call_tool(
+        &mut state,
+        3,
+        "propose_plan",
+        json!({ "goal": "adjust shared helper cleanly" }),
+    );
+    assert!(!plan_err, "propose_plan failed: {plan_res}");
+    assert!(plan_res["created_steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|s| s["allowed_files"].as_array().unwrap().iter())
+        .any(|f| f.as_str() == Some("src/reference.rs")));
 }

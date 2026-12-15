@@ -481,4 +481,46 @@ fn test_humanize_gate_verdict_never_false_green_and_classifies_rules() {
     };
     let empty_checks = humanize_gate_verdict(&empty_fail, &step);
     assert!(empty_checks.iter().any(|c| !c.passed));
+
+    // Unexecuted verification (verify_exit_code: None) must NEVER produce green tests passed!
+    let unverified = GateVerdict {
+        passed: true,
+        blocking_reasons: vec![],
+        warnings: vec![],
+        touched_files: vec![PosixPath::new("src/pricing.py")],
+        verify_exit_code: None,
+        verify_output_tail: String::new(),
+        remediation_advice: String::new(),
+    };
+    let unverified_checks = humanize_gate_verdict(&unverified, &step);
+    let tests_chk = unverified_checks.iter().find(|c| c.id == "tests").unwrap();
+    assert!(!tests_chk.passed);
+    assert_eq!(tests_chk.status, "not_run");
+    assert!(!tests_chk.detail.starts_with("Verified with"));
+
+    let mut no_cmd_step = sample_step();
+    no_cmd_step.verify_cmd = None;
+    let no_cmd_checks = humanize_gate_verdict(&unverified, &no_cmd_step);
+    let no_cmd_tests = no_cmd_checks.iter().find(|c| c.id == "tests").unwrap();
+    assert!(!no_cmd_tests.passed);
+    assert_eq!(no_cmd_tests.status, "not_run");
+
+    // Scope violation on a filename containing "cycle" (lifecycle.rs) must ONLY fail `scope`.
+    let lifecycle_block = GateVerdict {
+        passed: false,
+        blocking_reasons: vec![
+            "File 'crates/ultron-cli/src/commands/lifecycle.rs' is outside step allowed_files."
+                .into(),
+        ],
+        warnings: vec![],
+        touched_files: vec![PosixPath::new("crates/ultron-cli/src/commands/lifecycle.rs")],
+        verify_exit_code: None,
+        verify_output_tail: String::new(),
+        remediation_advice: String::new(),
+    };
+    let lc_checks = humanize_gate_verdict(&lifecycle_block, &step);
+    assert!(!lc_checks.iter().find(|c| c.id == "scope").unwrap().passed);
+    assert!(lc_checks.iter().find(|c| c.id == "dependencies").unwrap().passed);
+    assert!(lc_checks.iter().find(|c| c.id == "rules").unwrap().passed);
+    assert_eq!(lc_checks.iter().find(|c| c.id == "tests").unwrap().status, "not_run");
 }

@@ -240,18 +240,11 @@ impl ResolverIndex {
         }
     }
 
-    fn resolve_inner(
-        &self,
+    fn resolve_anchored_rel(
         source_file: &PosixPath,
         raw: &str,
         graph: &SystemGraph,
     ) -> Option<PosixPath> {
-        let direct = PosixPath::new(raw);
-        if graph.files.contains_key(&direct) {
-            return Some(direct);
-        }
-
-        // 1. Anchored relative paths emitted by TS/JS/Python extractors (`@rel:...`) or `./`/`../`.
         if let Some(rel_path) = raw.strip_prefix("@rel:") {
             if let Some(found) = Self::probe_exact_path(rel_path, graph) {
                 return Some(found);
@@ -269,67 +262,56 @@ impl ResolverIndex {
             }
             return None;
         }
-        if raw.starts_with("./") || raw.starts_with("../") || raw.starts_with('/') {
-            let joined = if let Some(stripped) = raw.strip_prefix('/') {
-                PosixPath::new(stripped)
-            } else {
-                resolve_relative_posix(source_file, raw)
-            };
-            return Self::probe_exact_path(joined.as_str(), graph);
-        }
+        let joined = if let Some(stripped) = raw.strip_prefix('/') {
+            PosixPath::new(stripped)
+        } else {
+            resolve_relative_posix(source_file, raw)
+        };
+        Self::probe_exact_path(joined.as_str(), graph)
+    }
 
-        // 2. Rust crate / super / self imports.
-        let segs: Vec<&str> = raw.split('/').filter(|s| !s.is_empty()).collect();
-        if let Some((&first, rest)) = segs.split_first() {
-            if first == "crate" {
-                let crate_root = crate_src_prefix(source_file);
-                return self.resolve_under_rust_root(&crate_root, rest, graph);
-            }
-            if first == "super" {
-                let super_hops = segs.iter().take_while(|&&s| s == "super").count();
-                let tail = &segs[super_hops..];
-                let src_str = source_file.as_str();
-                let is_mod_file = src_str == "mod.rs"
-                    || src_str == "lib.rs"
-                    || src_str == "main.rs"
-                    || src_str.ends_with("/mod.rs")
-                    || src_str.ends_with("/lib.rs")
-                    || src_str.ends_with("/main.rs");
-                let mut dir_parts: Vec<String> = source_file
-                    .parent()
-                    .map(|p| {
-                        p.as_str()
-                            .split('/')
-                            .filter(|s| !s.is_empty())
-                            .map(String::from)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let pop_count = if is_mod_file {
-                    super_hops
-                } else {
-                    super_hops.saturating_sub(1)
-                };
-                for _ in 0..pop_count {
-                    dir_parts.pop();
-                }
-                let base_dir = dir_parts.join("/");
-                return self.resolve_under_rust_root(&base_dir, tail, graph);
-            }
-            if first == "self" {
-                let base_dir = source_file
-                    .parent()
-                    .map(|p| p.as_str().to_string())
-                    .unwrap_or_default();
-                return self.resolve_under_rust_root(&base_dir, rest, graph);
-            }
-            if let Some(crate_root) = self.workspace_crates.get(first) {
-                return self.resolve_under_rust_root(crate_root, rest, graph);
-            }
+    fn resolve_rust_super(
+        &self,
+        source_file: &PosixPath,
+        segs: &[&str],
+        graph: &SystemGraph,
+    ) -> Option<PosixPath> {
+        let super_hops = segs.iter().take_while(|&&s| s == "super").count();
+        let tail = &segs[super_hops..];
+        let src_str = source_file.as_str();
+        let is_mod_file = matches!(src_str, "mod.rs" | "lib.rs" | "main.rs")
+            || src_str.ends_with("/mod.rs")
+            || src_str.ends_with("/lib.rs")
+            || src_str.ends_with("/main.rs");
+        let mut dir_parts: Vec<String> = source_file
+            .parent()
+            .map(|p| {
+                p.as_str()
+                    .split('/')
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let pop_count = if is_mod_file {
+            super_hops
+        } else {
+            super_hops.saturating_sub(1)
+        };
+        for _ in 0..pop_count {
+            dir_parts.pop();
         }
+        let base_dir = dir_parts.join("/");
+        self.resolve_under_rust_root(&base_dir, tail, graph)
+    }
 
-        // 3. Unique segment-bounded path / stem suffix match.
-        let raw_stem = strip_extension(raw);
+    fn resolve_suffix_or_parent(
+        &self,
+        source_file: &PosixPath,
+        raw: &str,
+        raw_stem: &str,
+        graph: &SystemGraph,
+    ) -> Option<PosixPath> {
         let suffix_matches: Vec<&PosixPath> = self
             .sorted_files
             .iter()
@@ -345,7 +327,6 @@ impl ResolverIndex {
         if suffix_matches.len() == 1 {
             return Some(suffix_matches[0].clone());
         } else if suffix_matches.len() > 1 {
-            // Disambiguate only if uniquely within the source file's crate/root area.
             let src_root = crate_src_prefix(source_file);
             if !src_root.is_empty() {
                 let scoped: Vec<&PosixPath> = suffix_matches
@@ -360,7 +341,6 @@ impl ResolverIndex {
             return None;
         }
 
-        // 3b. Leaf-module / symbol parent resolution (`from src.db.orders_repo import fetch_order`).
         if let Some((parent_mod, item)) = raw_stem.rsplit_once('/') {
             let parent_file = Self::probe_exact_path(parent_mod, graph).or_else(|| {
                 let matches: Vec<&PosixPath> = self
@@ -388,15 +368,59 @@ impl ResolverIndex {
             }
         }
 
-        // 4. Collision-safe basename/stem fallback (never resolves ambiguous collisions).
+        None
+    }
+
+    fn resolve_inner(
+        &self,
+        source_file: &PosixPath,
+        raw: &str,
+        graph: &SystemGraph,
+    ) -> Option<PosixPath> {
+        let direct = PosixPath::new(raw);
+        if graph.files.contains_key(&direct) {
+            return Some(direct);
+        }
+
+        if raw.starts_with("@rel:")
+            || raw.starts_with("./")
+            || raw.starts_with("../")
+            || raw.starts_with('/')
+        {
+            return Self::resolve_anchored_rel(source_file, raw, graph);
+        }
+
+        let segs: Vec<&str> = raw.split('/').filter(|s| !s.is_empty()).collect();
+        if let Some((&first, rest)) = segs.split_first() {
+            if first == "crate" {
+                let crate_root = crate_src_prefix(source_file);
+                return self.resolve_under_rust_root(&crate_root, rest, graph);
+            }
+            if first == "super" {
+                return self.resolve_rust_super(source_file, &segs, graph);
+            }
+            if first == "self" {
+                let base_dir = source_file
+                    .parent()
+                    .map(|p| p.as_str().to_string())
+                    .unwrap_or_default();
+                return self.resolve_under_rust_root(&base_dir, rest, graph);
+            }
+            if let Some(crate_root) = self.workspace_crates.get(first) {
+                return self.resolve_under_rust_root(crate_root, rest, graph);
+            }
+        }
+
+        let raw_stem = strip_extension(raw);
+        if let Some(found) = self.resolve_suffix_or_parent(source_file, raw, raw_stem, graph) {
+            return Some(found);
+        }
         if let Some(Some(canonical)) = self.unambiguous_basenames.get(raw) {
             return Some(canonical.clone());
         }
         if let Some(Some(canonical)) = self.unambiguous_basenames.get(raw_stem) {
             return Some(canonical.clone());
         }
-
-        // 5. Collision-safe symbol fallback.
         if let Some(Some(canonical)) = self.unambiguous_symbols.get(raw) {
             return Some(canonical.clone());
         }
