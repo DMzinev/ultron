@@ -7,7 +7,8 @@ use ultron_core::{
     StepStatus, StructuralRule, SystemGraph, VisionDoc,
 };
 use ultron_harness::{
-    humanize_gate_verdict, propose_steps_from_goal, summarize_codebase, summarize_diff_changes,
+    humanize_gate_verdict, propose_steps_from_goal, propose_steps_with_focus, summarize_codebase,
+    summarize_diff_changes,
 };
 use ultron_parser::{parse_source, CrossFileResolver};
 
@@ -523,4 +524,48 @@ fn test_humanize_gate_verdict_never_false_green_and_classifies_rules() {
     assert!(lc_checks.iter().find(|c| c.id == "dependencies").unwrap().passed);
     assert!(lc_checks.iter().find(|c| c.id == "rules").unwrap().passed);
     assert_eq!(lc_checks.iter().find(|c| c.id == "tests").unwrap().status, "not_run");
+}
+
+#[test]
+fn test_propose_steps_prioritizes_explicit_file_path_over_alphabetical_area() {
+    let temp = TempDir::new("explicit-path");
+    let root = temp.path();
+    let graph = index_files(
+        root,
+        &[
+            (
+                "crates/a-core/src/models/harness.rs",
+                Language::Rust,
+                "pub fn harness_core() {}\n",
+            ),
+            (
+                "crates/z-harness/src/human.rs",
+                Language::Rust,
+                "pub fn check_human() {}\n",
+            ),
+        ],
+    );
+    let vision = VisionDoc::empty();
+
+    let proposals = propose_steps_with_focus(
+        root,
+        &graph,
+        &vision,
+        "Inspect crates/z-harness/src/human.rs",
+        &[],
+    );
+    assert!(!proposals.is_empty());
+    assert!(
+        proposals[0]
+            .allowed_files
+            .contains(&"crates/z-harness/src/human.rs".to_string()),
+        "expected explicit file path first, got {:?}",
+        proposals[0].allowed_files
+    );
+    assert!(
+        !proposals[0]
+            .allowed_files
+            .contains(&"crates/a-core/src/models/harness.rs".to_string()),
+        "alphabetical core area must not displace explicit target path"
+    );
 }

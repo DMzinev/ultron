@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use ultron_core::{PlanStep, StepStatus, StructuralRule, TelemetryEvent, VisionDoc};
 use ultron_harness::{
     analyze_diff_abstraction, detect_verify_command, evaluate_diff_gate, humanize_gate_verdict,
-    parse_unified_diff, propose_steps_from_goal, step_diff_root, summarize_diff_changes,
+    parse_unified_diff, propose_steps_with_focus, step_diff_root, summarize_diff_changes,
     GateOptions, HarnessConfig, HarnessWorkspace, WorktreeManager,
 };
 use ultron_store::NewStep;
@@ -79,8 +79,16 @@ pub async fn post_propose_plan(
 
     state.refresh_graph().await;
     let vision = sync_vision_or_404(&state)?;
+    let pinned_files: Vec<String> = state
+        .store
+        .list_focus_pins(&state.repo_id)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| p.kind == "file")
+        .map(|p| p.path)
+        .collect();
     let graph = state.graph.read().await;
-    let proposals = propose_steps_from_goal(&state.repo_root, &graph, &vision, goal);
+    let proposals = propose_steps_with_focus(&state.repo_root, &graph, &vision, goal, &pinned_files);
     drop(graph);
 
     let mut created_steps = Vec::with_capacity(proposals.len());

@@ -3,130 +3,113 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Ultron — Focus &amp; Steering Cockpit</title>
+  <title>Ultron</title>
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
       <span class="logo" aria-hidden="true">U</span>
-      <div>
-        <div class="title-row">
-          <h1>Ultron</h1>
-          <span id="repoName" class="repo-name">Loading...</span>
-        </div>
-        <div id="repoPath" class="muted small mono"></div>
-      </div>
+      <h1 id="appHeading">Ultron</h1>
+      <span id="repoName" class="repo-name">Loading...</span>
     </div>
     <div class="top-meta">
-      <span id="savingsBadge" class="badge neutral hidden"></span>
-      <button id="lockBadge" type="button" class="ctrl-pill ok" title="Open Rules &amp; Vision settings">Checking rules...</button>
-      <span id="mcpBadge" class="badge neutral">Checking MCP</span>
-      <button id="themeToggleBtn" type="button" class="btn secondary small-btn" title="Switch light / dark theme">Dark theme</button>
-      <button id="openRulesBtn" type="button" class="btn secondary small-btn">Rules &amp; MCP</button>
+      <span id="mcpBadge" class="badge neutral">Checking...</span>
+      <button id="openFilesBtn" type="button" class="btn secondary small-btn">Files</button>
+      <button id="clearChatBtn" type="button" class="btn secondary small-btn">New chat</button>
+      <button id="openSettingsBtn" type="button" class="btn secondary small-btn">Settings</button>
     </div>
   </header>
 
   <div id="offlineBanner" class="offline-banner hidden" role="alert">Connection lost — Ultron server unreachable. Retrying automatically...</div>
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
-  <main class="cockpit">
-    <section class="thread-col card" aria-label="Single prompt and agent steering">
-      <div class="row between col-head">
-        <div>
-          <h2>Prompt &amp; Steering</h2>
-          <span class="muted small">Steer Antigravity or API runner with focused context and explicit scopes.</span>
-        </div>
-        <button id="clearChatBtn" type="button" class="btn secondary small-btn">Fresh context</button>
+  <main class="chat-shell" aria-label="Text Ultron">
+    <section id="stepQueuePanel" class="step-panel stack hidden" aria-label="Tasks and approvals">
+      <div class="row between">
+        <strong class="small muted" id="stepQueueLabel">Tasks (0)</strong>
       </div>
-
-      <section id="stepQueuePanel" class="step-panel stack hidden" aria-label="Step queue and scope">
-        <div class="row between">
-          <strong class="small muted" id="stepQueueLabel">Steps (0)</strong>
-        </div>
-        <div id="stepQueueBar" class="chip-row"></div>
-        <div id="activeStepCard" class="stack"></div>
-      </section>
-
-      <div id="threadList" class="thread-list"></div>
-
-      <form id="promptForm" class="composer">
-        <div class="row between">
-          <div id="postureRow" class="chip-row" role="group" aria-label="Prompt posture">
-            <button type="button" class="chip" data-posture="challenge">Challenge (Read-Only)</button>
-            <button type="button" class="chip active" data-posture="plan">Plan</button>
-            <button type="button" class="chip" data-posture="build">Build</button>
-          </div>
-          <div class="row">
-            <input id="docFileInput" type="file" multiple class="hidden">
-            <button id="attachDocBtn" type="button" class="btn secondary small-btn">+ Attach file</button>
-          </div>
-        </div>
-
-        <div class="prompt-wrap">
-          <textarea id="promptInput" rows="3" placeholder="Tell Ultron what to inspect, challenge, plan, or steer... Type @ to pin a file or drop specs/CSVs/HTML here."></textarea>
-          <div id="atPicker" class="at-picker hidden" role="listbox" aria-label="Pin repository file"></div>
-        </div>
-
-        <div class="row between">
-          <span id="dropHint" class="muted small">Drop files anywhere in composer · Type @ to pin · Ctrl+Enter to send</span>
-          <button id="sendPromptBtn" type="submit" class="btn primary">Propose plan</button>
-        </div>
-      </form>
+      <div id="stepQueueBar" class="chip-row"></div>
+      <div id="activeStepCard" class="stack"></div>
     </section>
 
-    <aside class="rail-col stack" aria-label="Focus context and quality controls">
-      <section class="card stack">
-        <div class="row between">
-          <h2>Grounding &amp; Abstraction</h2>
-          <span id="groundingPill" class="badge neutral">Waiting</span>
-        </div>
-        <div id="groundingBox" class="small muted">Type a goal or pin files to measure concreteness and blast radius.</div>
-        <label class="toggle-row">
-          <input id="strictGateToggle" type="checkbox">
-          <span><strong>Strict Gate</strong> (block over-abstracted &amp; risky edits)</span>
-        </label>
-      </section>
+    <div id="threadList" class="thread-list" aria-live="polite"></div>
 
-      <section class="card stack">
-        <div class="row between">
-          <h2>Focus Context <span class="muted small">(Read-Only)</span></h2>
-          <span id="focusCount" class="badge neutral">0 pinned</span>
-        </div>
-        <div id="pinnedChips" class="chip-row"></div>
-        <input id="fileFilterInput" type="search" placeholder="Filter repo files to pin or inspect...">
-        <div id="repoFilesMeta" class="row between small muted"></div>
-        <div id="repoFilesList" class="file-list"></div>
-        <div class="stack tight-gap">
-          <h3>Local Docs (.ultron/docs)</h3>
-          <div id="docsList" class="stack tight-gap small"></div>
-        </div>
-      </section>
+    <form id="promptForm" class="composer">
+      <div id="pinnedChips" class="chip-row hidden"></div>
+      <div id="groundingBar" class="ground-bar hidden small"></div>
 
-      <section class="card stack">
-        <div class="row between">
-          <h2>Blast Radius &amp; Health</h2>
-          <strong id="healthStat" class="badge neutral">-</strong>
+      <div class="prompt-wrap">
+        <textarea id="promptInput" rows="2" placeholder="Text Ultron what to check, plan, or build... Type @ to attach a file or drop docs here."></textarea>
+        <div id="atPicker" class="at-picker hidden" role="listbox" aria-label="Attach repository file"></div>
+      </div>
+
+      <div class="row between">
+        <div id="postureRow" class="chip-row" role="group" aria-label="Mode">
+          <button type="button" class="chip" data-posture="challenge" title="Read-only critique — edits nothing">Ask</button>
+          <button type="button" class="chip active" data-posture="plan" title="Break your goal into safe, scoped steps">Plan</button>
+          <button type="button" class="chip" data-posture="build" title="Create a scoped task ready to approve and run">Build</button>
         </div>
-        <div id="inspectBox" class="inspect-box stack tight-gap small muted">Click any file above to inspect callers, dependencies, and Protect status.</div>
-        <div id="warningsMeta" class="row between small muted"></div>
-        <div id="warningsList" class="stack tight-gap small"></div>
-      </section>
-    </aside>
+        <div class="row">
+          <input id="docFileInput" type="file" multiple class="hidden">
+          <button id="attachDocBtn" type="button" class="btn secondary small-btn">+ Attach</button>
+          <button id="sendPromptBtn" type="submit" class="btn primary">Plan</button>
+        </div>
+      </div>
+    </form>
   </main>
 
-  <dialog id="rulesModal" class="modal">
+  <dialog id="filesDrawer" class="drawer" aria-label="Files and health">
     <div class="stack">
       <div class="row between">
-        <h2>Project Rules &amp; AI Tool Setup</h2>
+        <div class="row">
+          <h2>Files &amp; Health</h2>
+          <strong id="healthStat" class="badge neutral">-</strong>
+        </div>
+        <button id="closeFilesBtn" type="button" class="btn secondary small-btn">Close</button>
+      </div>
+
+      <input id="fileFilterInput" type="search" placeholder="Search repo files or symbols...">
+      <div id="repoFilesMeta" class="row between small muted"></div>
+      <div id="repoFilesList" class="file-list"></div>
+
+      <div id="inspectBox" class="inspect-box stack tight-gap small muted">Click any file above to see callers, dependencies, or protect it.</div>
+      <div id="warningsMeta" class="row between small muted"></div>
+      <div id="warningsList" class="stack tight-gap small"></div>
+
+      <div class="stack tight-gap">
+        <div class="row between">
+          <h3>Attached Docs (.ultron/docs)</h3>
+          <button id="drawerAttachBtn" type="button" class="btn secondary small-btn">+ Upload</button>
+        </div>
+        <div id="docsList" class="stack tight-gap small"></div>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="rulesModal" class="modal" aria-label="Settings and project rules">
+    <div class="stack">
+      <div class="row between">
+        <h2>Settings &amp; Project Rules</h2>
         <button id="closeRulesBtn" type="button" class="btn secondary small-btn">Close</button>
       </div>
+
+      <div class="row between setting-strip">
+        <div class="row">
+          <button id="themeToggleBtn" type="button" class="btn secondary small-btn">Dark theme</button>
+          <span id="lockStatusBadge" class="badge neutral">Checking...</span>
+          <button id="toggleLockBtn" type="button" class="btn secondary small-btn">Lock rules</button>
+          <span id="savingsBadge" class="badge neutral hidden"></span>
+        </div>
+        <label class="toggle-row small">
+          <input id="strictGateToggle" type="checkbox">
+          <span><strong>Strict checks</strong> (block overly layered edits)</span>
+        </label>
+      </div>
+
       <div class="two-col">
         <div class="stack">
-          <div class="row between">
-            <strong>Project Vision</strong>
-            <button id="toggleLockBtn" type="button" class="btn secondary small-btn">Lock rules</button>
-          </div>
+          <strong>Project Rules</strong>
           <label for="vSummary">Goal</label>
           <textarea id="vSummary" rows="2"></textarea>
           <label for="vGoals">Priorities (one per line)</label>
@@ -149,7 +132,7 @@
             <input id="forbidToInput" type="text" placeholder="To">
             <button id="addForbidBtn" type="button" class="btn secondary small-btn">Block</button>
           </div>
-          <strong>AI Assistants (MCP) &amp; Git Hook</strong>
+          <strong>AI Tools (MCP) &amp; Git Hook</strong>
           <div id="clientsList" class="stack tight-gap small"></div>
           <div class="row between">
             <span id="hookStatusText" class="muted small">Checking hook...</span>

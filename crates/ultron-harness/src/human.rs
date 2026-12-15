@@ -783,6 +783,7 @@ pub fn propose_steps_from_goal(
 fn score_proposal_candidate(
     graph: &SystemGraph,
     path: &str,
+    goal_lower: &str,
     keywords: &[String],
     safe_pinned: &BTreeSet<String>,
 ) -> Option<(usize, String, Vec<String>)> {
@@ -800,6 +801,16 @@ fn score_proposal_candidate(
     let is_pinned = safe_pinned.contains(path);
     let mut score = usize::from(is_pinned) * 4;
     let mut matched_terms = Vec::new();
+    let path_lower = path.to_ascii_lowercase();
+    if goal_lower.contains(&path_lower) {
+        score += 50;
+        matched_terms.push(path.to_string());
+    } else if let Some(fname) = Path::new(path).file_name().and_then(|n| n.to_str()) {
+        if fname.len() >= 4 && goal_lower.contains(&fname.to_ascii_lowercase()) {
+            score += 20;
+            matched_terms.push(fname.to_string());
+        }
+    }
     for kw in keywords {
         let in_path = token_matches_keyword(&path_tokens, kw);
         let in_sym = token_matches_keyword(&syms_tokens, kw);
@@ -855,9 +866,10 @@ pub fn propose_steps_with_focus(
         }];
     }
 
+    let goal_lower = goal.to_ascii_lowercase().replace('\\', "/");
     let mut scored: Vec<(usize, String, Vec<String>)> = non_protected
         .iter()
-        .filter_map(|path| score_proposal_candidate(graph, path, &keywords, &safe_pinned))
+        .filter_map(|path| score_proposal_candidate(graph, path, &goal_lower, &keywords, &safe_pinned))
         .collect();
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
@@ -877,20 +889,27 @@ pub fn propose_steps_with_focus(
         }];
     }
 
-    let mut by_area: BTreeMap<String, (Vec<String>, BTreeSet<String>)> = BTreeMap::new();
-    for (_, path, terms) in scored.into_iter().take(6) {
+    let mut by_area: BTreeMap<String, (usize, Vec<String>, BTreeSet<String>)> = BTreeMap::new();
+    for (score, path, terms) in scored.into_iter().take(6) {
         let area = area_for_path(&path);
         let entry = by_area
             .entry(area)
-            .or_insert_with(|| (Vec::new(), BTreeSet::new()));
-        entry.0.push(path);
-        entry.1.extend(terms);
+            .or_insert_with(|| (score, Vec::new(), BTreeSet::new()));
+        if score > entry.0 {
+            entry.0 = score;
+        }
+        entry.1.push(path);
+        entry.2.extend(terms);
     }
 
-    let groups: Vec<(String, Vec<String>, Vec<String>)> = by_area
+    let mut ranked_areas: Vec<(String, (usize, Vec<String>, BTreeSet<String>))> =
+        by_area.into_iter().collect();
+    ranked_areas.sort_by(|a, b| b.1.0.cmp(&a.1.0).then_with(|| a.0.cmp(&b.0)));
+
+    let groups: Vec<(String, Vec<String>, Vec<String>)> = ranked_areas
         .into_iter()
         .take(3)
-        .map(|(area, (paths, terms))| (area, paths, terms.into_iter().collect()))
+        .map(|(area, (_, paths, terms))| (area, paths, terms.into_iter().collect()))
         .collect();
     let total = groups.len();
 

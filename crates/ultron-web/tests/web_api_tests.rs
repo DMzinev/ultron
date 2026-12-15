@@ -816,14 +816,16 @@ fn test_embedded_spa_lean_zero_jargon_and_zero_game_assets() {
         }
         if name == "index.html" {
             for landmark in [
-                "Prompt &amp; Steering",
-                "Grounding &amp; Abstraction",
-                "Focus Context",
-                "Challenge (Read-Only)",
+                "chat-shell",
+                "filesDrawer",
+                "rulesModal",
+                "data-posture=\"challenge\"",
+                "data-posture=\"plan\"",
+                "data-posture=\"build\"",
             ] {
                 assert!(
                     content.contains(landmark),
-                    "index.html must expose 2-layer cockpit landmark '{landmark}'"
+                    "index.html must expose clean single-chat landmark '{landmark}'"
                 );
             }
             for old_tab in ["tab-understand", "tab-plan", "tab-review", "tab-rules"] {
