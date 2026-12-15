@@ -18,10 +18,8 @@ struct TempDir {
 impl TempDir {
     fn new(prefix: &str) -> Self {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "ultron-abs-{prefix}-{}-{id}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("ultron-abs-{prefix}-{}-{id}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).unwrap();
         Self { path }
@@ -78,7 +76,10 @@ fn locked_vision(protected: &[&str]) -> VisionDoc {
 #[test]
 fn test_goal_grounding_edge_and_boundary_cases() {
     let dir = build_sample_repo(&[
-        ("src/pricing.rs", "pub fn apply_discount(total: f64) -> f64 { total * 0.9 }\n"),
+        (
+            "src/pricing.rs",
+            "pub fn apply_discount(total: f64) -> f64 { total * 0.9 }\n",
+        ),
         ("src/auth.rs", "pub fn verify_token() -> bool { true }\n"),
     ]);
     let root = &dir.path;
@@ -147,7 +148,10 @@ fn test_goal_grounding_edge_and_boundary_cases() {
     );
     assert_eq!(concrete.level, GroundingLevel::Concrete);
     assert!(concrete.score >= 70);
-    assert!(concrete.matched_symbols.iter().any(|s| s == "apply_discount"));
+    assert!(concrete
+        .matched_symbols
+        .iter()
+        .any(|s| s == "apply_discount"));
     assert!(!concrete.matched_docs.is_empty());
 }
 
@@ -185,7 +189,12 @@ fn test_abstraction_meter_clean_vs_over_abstracted_boundaries_and_sprawl() {
 +        return sub + t
 ";
     let clean_rep = analyze_diff_abstraction(root, &graph, clean_diff, false);
-    assert_eq!(clean_rep.level, AbstractionLevel::Tight, "findings: {:?}", clean_rep.findings);
+    assert_eq!(
+        clean_rep.level,
+        AbstractionLevel::Tight,
+        "findings: {:?}",
+        clean_rep.findings
+    );
     assert_eq!(clean_rep.single_use_abstractions, 0);
     assert_eq!(clean_rep.passthrough_wrappers, 0);
 
@@ -210,7 +219,10 @@ fn test_abstraction_meter_clean_vs_over_abstracted_boundaries_and_sprawl() {
     assert_eq!(over_rep.level, AbstractionLevel::OverAbstracted);
     assert_eq!(over_rep.single_use_abstractions, 1);
     assert_eq!(over_rep.passthrough_wrappers, 1);
-    assert!(over_rep.flatten_prompt.as_deref().is_some_and(|p| p.contains("DiscountStrategy")));
+    assert!(over_rep
+        .flatten_prompt
+        .as_deref()
+        .is_some_and(|p| p.contains("DiscountStrategy")));
 
     // 4. Trait used TWICE in external sites -> boundary <= 1 vs 2 (NOT single-use!)
     let multi_use_diff = "\
@@ -309,7 +321,11 @@ fn test_direct_mode_head_abstraction_and_strict_gate_enforcement() {
     git(root, &["config", "user.name", "Ultron Test"]);
     git(root, &["config", "user.email", "test@example.com"]);
     fs::create_dir_all(root.join("src")).unwrap();
-    fs::write(root.join("src/lib.rs"), "pub fn core_val() -> i32 {\n    1\n}\n").unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub fn core_val() -> i32 {\n    1\n}\n",
+    )
+    .unwrap();
     git(root, &["add", "src/lib.rs"]);
     git(root, &["commit", "-m", "init"]);
 
@@ -344,7 +360,10 @@ fn test_direct_mode_head_abstraction_and_strict_gate_enforcement() {
     .unwrap();
     assert!(warn_verdict.passed);
     assert!(
-        warn_verdict.warnings.iter().any(|w| w.contains("Over-abstracted diff")),
+        warn_verdict
+            .warnings
+            .iter()
+            .any(|w| w.contains("Over-abstracted diff")),
         "expected Over-abstracted warning, got: {:?}",
         warn_verdict.warnings
     );
@@ -366,6 +385,9 @@ fn test_direct_mode_head_abstraction_and_strict_gate_enforcement() {
     .unwrap();
     assert!(!strict_verdict.passed);
     let checks = humanize_gate_verdict(&strict_verdict, &step);
-    let q = checks.iter().find(|c| c.id == "quality").expect("expected 5th quality check");
+    let q = checks
+        .iter()
+        .find(|c| c.id == "quality")
+        .expect("expected 5th quality check");
     assert!(!q.passed);
 }

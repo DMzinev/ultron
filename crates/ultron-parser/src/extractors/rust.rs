@@ -235,8 +235,6 @@ fn extract_rust_use_declaration(
     path: &PosixPath,
     node: Node<'_>,
     inline_mod_depth: usize,
-    barrel: bool,
-    crate_root: bool,
     declared_mods: &HashSet<String>,
     source: &[u8],
     edges: &mut Vec<DependencyEdge>,
@@ -263,9 +261,9 @@ fn extract_rust_use_declaration(
         }
 
         if inline_mod_depth == 0
-            && barrel
             && is_pub_use
-            && is_child_reexport(&segs, declared_mods, crate_root)
+            && is_barrel_file(path)
+            && is_child_reexport(&segs, declared_mods, is_crate_root_file(path))
         {
             continue;
         }
@@ -278,7 +276,11 @@ fn extract_rust_use_declaration(
     }
 }
 
-fn collect_declared_mods(container: Node<'_>, inline_mod_depth: usize, source: &[u8]) -> HashSet<String> {
+fn collect_declared_mods(
+    container: Node<'_>,
+    inline_mod_depth: usize,
+    source: &[u8],
+) -> HashSet<String> {
     let mut declared_mods = HashSet::new();
     if inline_mod_depth != 0 {
         return declared_mods;
@@ -303,8 +305,6 @@ fn extract_rust_block_at_depth(
     edges: &mut Vec<DependencyEdge>,
 ) {
     let declared_mods = collect_declared_mods(container, inline_mod_depth, source);
-    let barrel = is_barrel_file(path);
-    let crate_root = is_crate_root_file(path);
 
     let mut cursor = container.walk();
     for child in container.children(&mut cursor) {
@@ -344,8 +344,6 @@ fn extract_rust_block_at_depth(
                 path,
                 child,
                 inline_mod_depth,
-                barrel,
-                crate_root,
                 &declared_mods,
                 source,
                 edges,

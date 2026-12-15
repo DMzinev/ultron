@@ -400,10 +400,7 @@ fn test_dogfood_ultron_live_graph_truth_and_health() {
     );
 
     assert!(
-        overview
-            .files
-            .windows(2)
-            .all(|w| w[0].path <= w[1].path),
+        overview.files.windows(2).all(|w| w[0].path <= w[1].path),
         "overview.files must be deterministically sorted"
     );
     assert!(
@@ -431,8 +428,20 @@ fn test_humanize_gate_verdict_never_false_green_and_classifies_rules() {
     };
     let unlocked_checks = humanize_gate_verdict(&unlocked, &step);
     assert_eq!(unlocked_checks.len(), 4);
-    assert!(unlocked_checks.iter().find(|c| c.id == "scope").unwrap().passed);
-    assert!(!unlocked_checks.iter().find(|c| c.id == "rules").unwrap().passed);
+    assert!(
+        unlocked_checks
+            .iter()
+            .find(|c| c.id == "scope")
+            .unwrap()
+            .passed
+    );
+    assert!(
+        !unlocked_checks
+            .iter()
+            .find(|c| c.id == "rules")
+            .unwrap()
+            .passed
+    );
 
     // Space-formatted ForbidImport & MaxComplexity rules must fail `rules`.
     let rule_block = GateVerdict {
@@ -514,16 +523,27 @@ fn test_humanize_gate_verdict_never_false_green_and_classifies_rules() {
                 .into(),
         ],
         warnings: vec![],
-        touched_files: vec![PosixPath::new("crates/ultron-cli/src/commands/lifecycle.rs")],
+        touched_files: vec![PosixPath::new(
+            "crates/ultron-cli/src/commands/lifecycle.rs",
+        )],
         verify_exit_code: None,
         verify_output_tail: String::new(),
         remediation_advice: String::new(),
     };
     let lc_checks = humanize_gate_verdict(&lifecycle_block, &step);
     assert!(!lc_checks.iter().find(|c| c.id == "scope").unwrap().passed);
-    assert!(lc_checks.iter().find(|c| c.id == "dependencies").unwrap().passed);
+    assert!(
+        lc_checks
+            .iter()
+            .find(|c| c.id == "dependencies")
+            .unwrap()
+            .passed
+    );
     assert!(lc_checks.iter().find(|c| c.id == "rules").unwrap().passed);
-    assert_eq!(lc_checks.iter().find(|c| c.id == "tests").unwrap().status, "not_run");
+    assert_eq!(
+        lc_checks.iter().find(|c| c.id == "tests").unwrap().status,
+        "not_run"
+    );
 }
 
 #[test]

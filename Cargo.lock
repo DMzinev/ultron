@@ -1978,7 +1978,7 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
 name = "ultron-cli"
-version = "2.2.0"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1999,7 +1999,7 @@ dependencies = [
 
 [[package]]
 name = "ultron-core"
-version = "2.2.0"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "petgraph",
@@ -2012,7 +2012,7 @@ dependencies = [
 
 [[package]]
 name = "ultron-harness"
-version = "2.2.0"
+version = "3.0.0"
 dependencies = [
  "chrono",
  "globset",
@@ -2031,7 +2031,7 @@ dependencies = [
 
 [[package]]
 name = "ultron-mcp"
-version = "2.2.0"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2050,7 +2050,7 @@ dependencies = [
 
 [[package]]
 name = "ultron-parser"
-version = "2.2.0"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "ignore",
@@ -2075,7 +2075,7 @@ dependencies = [
 
 [[package]]
 name = "ultron-store"
-version = "2.2.0"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2090,7 +2090,7 @@ dependencies = [
 
 [[package]]
 name = "ultron-web"
-version = "2.2.0"
+version = "3.0.0"
 dependencies = [
  "axum",
  "reqwest",

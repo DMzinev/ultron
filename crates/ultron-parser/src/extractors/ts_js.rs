@@ -119,8 +119,7 @@ fn extract_ts_function(
 }
 
 fn strip_string_quotes(raw: &str) -> &str {
-    raw.trim()
-        .trim_matches(&['\'', '"', '`'][..])
+    raw.trim().trim_matches(&['\'', '"', '`'][..])
 }
 
 fn resolve_relative_specifier(source_file: &PosixPath, raw: &str) -> PosixPath {
@@ -254,7 +253,10 @@ fn extract_ts_var_functions(
         ) else {
             continue;
         };
-        if matches!(val.kind(), "arrow_function" | "function_expression" | "function") {
+        if matches!(
+            val.kind(),
+            "arrow_function" | "function_expression" | "function"
+        ) {
             symbols.push(extract_ts_function(
                 path,
                 val,

@@ -949,7 +949,9 @@ fn test_mcp_focus_pins_doc_slices_and_strict_gate() {
     let (start_err, started) = call_tool(&mut state, 1, "start_next_step", json!({}));
     assert!(!start_err, "start_next_step failed: {started}");
     assert_eq!(started["focus_read_only"], true);
-    assert!(started["target_file_contents"]["src/lib.rs"].as_str().is_some());
+    assert!(started["target_file_contents"]["src/lib.rs"]
+        .as_str()
+        .is_some());
     assert!(started["focus_file_contents"]["src/reference.rs"]
         .as_str()
         .is_some_and(|s| s.contains("reference_rule")));

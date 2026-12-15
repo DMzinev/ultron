@@ -488,7 +488,8 @@ fn handle_propose_plan(args: &Value, ctx: &RepoContext) -> Result<ToolCallResult
         .filter(|p| p.kind == "file")
         .map(|p| p.path)
         .collect();
-    let proposals = propose_steps_with_focus(&ws.repo_root, ctx.graph(), &vision, goal, &pinned_files);
+    let proposals =
+        propose_steps_with_focus(&ws.repo_root, ctx.graph(), &vision, goal, &pinned_files);
     let mut created_steps = Vec::with_capacity(proposals.len());
     for prop in &proposals {
         let created = ws.store.create_step(

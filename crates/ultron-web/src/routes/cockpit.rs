@@ -70,9 +70,10 @@ pub async fn get_cockpit(State(state): State<Arc<WebAppState>>) -> Result<Json<V
     };
 
     let repo_docs = state.repo_root.clone();
-    let docs = tokio::task::spawn_blocking(move || list_embedded_docs(&repo_docs).unwrap_or_default())
-        .await
-        .unwrap_or_default();
+    let docs =
+        tokio::task::spawn_blocking(move || list_embedded_docs(&repo_docs).unwrap_or_default())
+            .await
+            .unwrap_or_default();
 
     Ok(Json(json!({
         "status": {
@@ -104,9 +105,10 @@ pub async fn put_cockpit_settings(
     State(state): State<Arc<WebAppState>>,
     Json(req): Json<UpdateCockpitSettingsRequest>,
 ) -> Result<Json<Value>> {
-    let saved = state
-        .store
-        .update_cockpit_settings(&state.repo_id, &req.posture, req.strict_gate)?;
+    let saved =
+        state
+            .store
+            .update_cockpit_settings(&state.repo_id, &req.posture, req.strict_gate)?;
     Ok(Json(serde_json::to_value(saved).unwrap_or(Value::Null)))
 }
 
@@ -215,13 +217,19 @@ async fn handle_challenge_posture(
             lines.push(format!("• Target hotspot: {fact}"));
         }
         if !grounding.matched_docs.is_empty() {
-            lines.push(format!("• Grounding docs: {}", grounding.matched_docs.join(", ")));
+            lines.push(format!(
+                "• Grounding docs: {}",
+                grounding.matched_docs.join(", ")
+            ));
         }
         for r in &grounding.reasons {
             lines.push(format!("• {r}"));
         }
         if !protected_rules.is_empty() {
-            lines.push(format!("• Protected guardrails: {}", protected_rules.join(", ")));
+            lines.push(format!(
+                "• Protected guardrails: {}",
+                protected_rules.join(", ")
+            ));
         }
         lines.push(format!("Next: {}", grounding.recommendation));
         lines.join("\n")
@@ -245,13 +253,8 @@ fn handle_plan_posture(
     pinned_files: &[String],
     grounding: &GoalGroundingReport,
 ) -> Result<(Option<String>, String, String, Vec<PlanStep>)> {
-    let proposals = propose_steps_with_focus(
-        &state.repo_root,
-        graph,
-        vision,
-        message,
-        pinned_files,
-    );
+    let proposals =
+        propose_steps_with_focus(&state.repo_root, graph, vision, message, pinned_files);
     let mut step_ids = Vec::with_capacity(proposals.len());
     let mut created_steps = Vec::with_capacity(proposals.len());
     for prop in &proposals {
@@ -325,13 +328,8 @@ fn handle_build_posture(
         .into_iter()
         .find(|s| s.status == StepStatus::Approved)
         .map(|s| s.id);
-    let proposals = propose_steps_with_focus(
-        &state.repo_root,
-        graph,
-        vision,
-        message,
-        pinned_files,
-    );
+    let proposals =
+        propose_steps_with_focus(&state.repo_root, graph, vision, message, pinned_files);
     let first = proposals
         .into_iter()
         .next()
@@ -383,11 +381,7 @@ pub async fn post_cockpit_prompt(
     }
 
     let current_settings = state.store.get_cockpit_settings(&state.repo_id)?;
-    let posture = validate_posture(
-        req.posture
-            .as_deref()
-            .unwrap_or(&current_settings.posture),
-    )?;
+    let posture = validate_posture(req.posture.as_deref().unwrap_or(&current_settings.posture))?;
     if req.posture.is_some() && posture != current_settings.posture {
         let _ = state.store.update_cockpit_settings(
             &state.repo_id,
@@ -437,8 +431,12 @@ pub async fn post_cockpit_prompt(
     .map_err(|e| WebError::Internal(e.to_string()))?;
 
     let (step_id_opt, assistant_content, metadata_json, created_steps) = match posture {
-        "challenge" => handle_challenge_posture(&state, &graph, &vision, &message, &grounding).await,
-        "plan" => handle_plan_posture(&state, &graph, &vision, &message, &pinned_files, &grounding)?,
+        "challenge" => {
+            handle_challenge_posture(&state, &graph, &vision, &message, &grounding).await
+        }
+        "plan" => {
+            handle_plan_posture(&state, &graph, &vision, &message, &pinned_files, &grounding)?
+        }
         _ => handle_build_posture(&state, &graph, &vision, &message, &pinned_files, &grounding)?,
     };
 

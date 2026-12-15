@@ -78,7 +78,11 @@ fn test_formats_cache_pruning_and_windows_collision_safety() {
     .unwrap();
 
     // JSON & TOML
-    fs::write(inbox.join("schema.json"), r#"{"version":1,"routes":["/a"]}"#).unwrap();
+    fs::write(
+        inbox.join("schema.json"),
+        r#"{"version":1,"routes":["/a"]}"#,
+    )
+    .unwrap();
     fs::write(inbox.join("bad.json"), "{ invalid json").unwrap();
 
     // Binary NUL byte & PDF stub
@@ -191,10 +195,7 @@ fn test_slicer_respects_fences_utf8_and_zero_boundaries() {
 
     // Fenced `# not a heading about billing` must NOT split Code Example into a fake heading
     let docs = list_embedded_docs(dir.path()).unwrap();
-    assert!(!docs[0]
-        .sections
-        .iter()
-        .any(|s| s.contains("not a heading")));
+    assert!(!docs[0].sections.iter().any(|s| s.contains("not a heading")));
 
     // Multi-byte UTF-8 truncation within small token budget never panics
     let res = slice_docs_for_query(dir.path(), "stripe billing", 20).unwrap();
@@ -217,7 +218,8 @@ fn test_oversized_file_stub_and_symlink_skip() {
     let outside = dir.path().join("secret.txt");
     fs::write(&outside, "outside secret").unwrap();
     #[cfg(windows)]
-    let symlink_created = std::os::windows::fs::symlink_file(&outside, inbox.join("link.txt")).is_ok();
+    let symlink_created =
+        std::os::windows::fs::symlink_file(&outside, inbox.join("link.txt")).is_ok();
     #[cfg(unix)]
     let symlink_created = std::os::unix::fs::symlink(&outside, inbox.join("link.txt")).is_ok();
 
@@ -225,7 +227,10 @@ fn test_oversized_file_stub_and_symlink_skip() {
     assert_eq!(report1.total_files, 1);
     assert_eq!(report1.docs[0].status, DocStatus::TooLarge);
     if symlink_created {
-        assert!(!report1.docs.iter().any(|d| d.source_path.contains("link.txt")));
+        assert!(!report1
+            .docs
+            .iter()
+            .any(|d| d.source_path.contains("link.txt")));
     }
 
     let report2 = sync_inbox_docs(dir.path()).unwrap();

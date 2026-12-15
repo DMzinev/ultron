@@ -327,7 +327,11 @@ fn handle_prompt_get(name: &str, args: &Value) -> Result<Value> {
     }))
 }
 
-fn handle_initialize(state: &mut McpServerState, req: &JsonRpcRequest, req_id: Value) -> JsonRpcResponse {
+fn handle_initialize(
+    state: &mut McpServerState,
+    req: &JsonRpcRequest,
+    req_id: Value,
+) -> JsonRpcResponse {
     state.update_roots_from_initialize(req.params.as_ref());
     JsonRpcResponse::success(
         req_id,
@@ -415,9 +419,13 @@ pub fn handle_json_rpc_request(line: &str, state: &mut McpServerState) -> Option
     let req_id = req.id.clone().unwrap_or(Value::Null);
     let resp = match req.method.as_str() {
         "initialize" => handle_initialize(state, &req, req_id),
-        "tools/list" => JsonRpcResponse::success(req_id, json!({ "tools": state.tools.list_tools() })),
+        "tools/list" => {
+            JsonRpcResponse::success(req_id, json!({ "tools": state.tools.list_tools() }))
+        }
         "tools/call" => handle_tools_call(state, req.params.unwrap_or(Value::Null), req_id),
-        "resources/list" => JsonRpcResponse::success(req_id, json!({ "resources": list_resources() })),
+        "resources/list" => {
+            JsonRpcResponse::success(req_id, json!({ "resources": list_resources() }))
+        }
         "resources/read" => handle_resources_read_rpc(state, req.params.as_ref(), req_id),
         "prompts/list" => JsonRpcResponse::success(req_id, json!({ "prompts": list_prompts() })),
         "prompts/get" => handle_prompts_get_rpc(req.params.unwrap_or(Value::Null), req_id),

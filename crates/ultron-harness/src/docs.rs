@@ -113,7 +113,11 @@ fn ensure_clean_dir_entry(root: &Path, dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn collect_inbox_files(inbox_dir: &Path, cur: &Path, out: &mut Vec<(String, PathBuf, u64)>) -> Result<()> {
+fn collect_inbox_files(
+    inbox_dir: &Path,
+    cur: &Path,
+    out: &mut Vec<(String, PathBuf, u64)>,
+) -> Result<()> {
     let mut entries: Vec<PathBuf> = fs::read_dir(cur)?
         .filter_map(|e| e.ok().map(|entry| entry.path()))
         .collect();
@@ -294,7 +298,12 @@ fn csv_to_markdown(rel: &str, text: &str, delimiter: char) -> String {
         return format!("# {rel}\n\n_Empty table._\n");
     }
     let total_rows = rows.len();
-    let col_count = rows.iter().take(MAX_CSV_ROWS + 1).map(|r| r.len()).max().unwrap_or(1);
+    let col_count = rows
+        .iter()
+        .take(MAX_CSV_ROWS + 1)
+        .map(|r| r.len())
+        .max()
+        .unwrap_or(1);
     let mut out = format!("# {rel}\n\n");
     let escape_cell = |s: &str| s.replace('|', "\\|").replace('\n', " ");
 
@@ -630,7 +639,10 @@ fn parse_existing_doc_record(doc_file: &Path, slug: &str) -> Option<EmbeddedDocR
         slug: slug.to_string(),
         source_path: fm.get("source")?.clone(),
         doc_path: format!(".ultron/docs/{slug}.md"),
-        format: fm.get("format").cloned().unwrap_or_else(|| "unknown".into()),
+        format: fm
+            .get("format")
+            .cloned()
+            .unwrap_or_else(|| "unknown".into()),
         status,
         sha256: fm.get("sha256").cloned().unwrap_or_default(),
         raw_bytes: fm
@@ -678,44 +690,61 @@ fn write_docs_index(docs_dir: &Path, docs: &[EmbeddedDocRecord]) -> Result<PathB
     Ok(index_path)
 }
 
-fn write_or_use_cached_doc(
-    target_doc: &Path,
-    slug: &str,
-    rel: &str,
-    sha: &str,
-    format: &str,
+struct DocWriteSpec<'a> {
+    target_doc: &'a Path,
+    slug: &'a str,
+    rel: &'a str,
+    sha: &'a str,
+    format: &'a str,
     status: DocStatus,
     byte_len: u64,
-    body: &str,
+    body: &'a str,
+}
+
+fn write_or_use_cached_doc(
+    spec: DocWriteSpec<'_>,
     skipped_cached: &mut usize,
     converted_count: &mut usize,
 ) -> Result<EmbeddedDocRecord> {
-    let expected_source = format!(".ultron/inbox/{rel}");
-    if let Some(existing) = parse_existing_doc_record(target_doc, slug) {
-        if existing.sha256 == sha && existing.status == status && existing.source_path == expected_source
+    let expected_source = format!(".ultron/inbox/{}", spec.rel);
+    if let Some(existing) = parse_existing_doc_record(spec.target_doc, spec.slug) {
+        if existing.sha256 == spec.sha
+            && existing.status == spec.status
+            && existing.source_path == expected_source
         {
             *skipped_cached += 1;
             return Ok(existing);
         }
     }
-    let (rendered, md_tokens, sections) =
-        render_doc_file(rel, sha, format, status, byte_len, body);
-    fs::write(target_doc, rendered)?;
+    let (rendered, md_tokens, sections) = render_doc_file(
+        spec.rel,
+        spec.sha,
+        spec.format,
+        spec.status,
+        spec.byte_len,
+        spec.body,
+    );
+    fs::write(spec.target_doc, rendered)?;
     *converted_count += 1;
     Ok(EmbeddedDocRecord {
-        slug: slug.to_string(),
+        slug: spec.slug.to_string(),
         source_path: expected_source,
-        doc_path: format!(".ultron/docs/{slug}.md"),
-        format: format.to_string(),
-        status,
-        sha256: sha.to_string(),
-        raw_bytes: byte_len,
+        doc_path: format!(".ultron/docs/{}.md", spec.slug),
+        format: spec.format.to_string(),
+        status: spec.status,
+        sha256: spec.sha.to_string(),
+        raw_bytes: spec.byte_len,
         md_tokens,
         sections,
     })
 }
 
-fn convert_inbox_payload(rel: &str, ext: &str, fallback_fmt: String, bytes: &[u8]) -> (String, DocStatus, String) {
+fn convert_inbox_payload(
+    rel: &str,
+    ext: &str,
+    fallback_fmt: String,
+    bytes: &[u8],
+) -> (String, DocStatus, String) {
     if matches!(ext, "pdf" | "png" | "jpg" | "jpeg" | "webp") {
         return (
             ext.to_string(),
@@ -725,8 +754,10 @@ fn convert_inbox_payload(rel: &str, ext: &str, fallback_fmt: String, bytes: &[u8
             ),
         );
     }
-    if matches!(ext, "docx" | "xlsx" | "pptx" | "zip" | "exe" | "dll" | "bin")
-        || bytes.contains(&0)
+    if matches!(
+        ext,
+        "docx" | "xlsx" | "pptx" | "zip" | "exe" | "dll" | "bin"
+    ) || bytes.contains(&0)
     {
         return (
             fallback_fmt,
@@ -776,14 +807,16 @@ fn sync_single_inbox_item(
             "# {rel}\n\n> Status: `too_large` ({byte_len} bytes exceeds {MAX_INBOX_FILE_BYTES}-byte limit). Split or summarize this file before embedding.\n"
         );
         return write_or_use_cached_doc(
-            &target_doc,
-            slug,
-            rel,
-            &sha,
-            &fallback_fmt,
-            DocStatus::TooLarge,
-            byte_len,
-            &body,
+            DocWriteSpec {
+                target_doc: &target_doc,
+                slug,
+                rel,
+                sha: &sha,
+                format: &fallback_fmt,
+                status: DocStatus::TooLarge,
+                byte_len,
+                body: &body,
+            },
             skipped_cached,
             converted_count,
         );
@@ -800,14 +833,16 @@ fn sync_single_inbox_item(
 
     let (format, status, body) = convert_inbox_payload(rel, &ext, fallback_fmt, &bytes);
     write_or_use_cached_doc(
-        &target_doc,
-        slug,
-        rel,
-        &sha,
-        &format,
-        status,
-        byte_len,
-        &body,
+        DocWriteSpec {
+            target_doc: &target_doc,
+            slug,
+            rel,
+            sha: &sha,
+            format: &format,
+            status,
+            byte_len,
+            body: &body,
+        },
         skipped_cached,
         converted_count,
     )
@@ -1026,7 +1061,13 @@ fn score_doc_sections_for_file(
             }
         }
         if score > 0 {
-            candidates.push((score, doc_path.clone(), source_path.clone(), heading, content));
+            candidates.push((
+                score,
+                doc_path.clone(),
+                source_path.clone(),
+                heading,
+                content,
+            ));
         }
     }
 }
@@ -1045,7 +1086,14 @@ fn pack_slices_to_budget(
         let tok = approx_tokens(&content);
         if tok <= remaining_tokens {
             used_tokens += tok;
-            slices.push(DocSlice { doc_path, source_path, heading, tokens: tok, score, content });
+            slices.push(DocSlice {
+                doc_path,
+                source_path,
+                heading,
+                tokens: tok,
+                score,
+                content,
+            });
             continue;
         }
         if remaining_tokens > 0 {
@@ -1107,7 +1155,11 @@ pub fn slice_docs_for_query(
         score_doc_sections_for_file(&path, &keywords, &mut total_doc_tokens, &mut candidates);
     }
 
-    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.3.cmp(&b.3)));
+    candidates.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.3.cmp(&b.3))
+    });
     let (slices, used_tokens) = pack_slices_to_budget(candidates, max_tokens);
 
     let savings_pct = if total_doc_tokens > 0 && used_tokens <= total_doc_tokens {

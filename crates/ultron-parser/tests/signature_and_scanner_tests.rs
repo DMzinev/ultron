@@ -440,16 +440,18 @@ fn test_ts_js_relative_reexport_require_and_collision_isolation() {
     let consumer = PosixPath::new("src/a/consumer.ts");
 
     let deps = graph.immediate_dependencies(&consumer);
-    assert!(deps.contains(&a_idx), "expected src/a/index.ts, got {deps:?}");
-    assert!(deps.contains(&b_idx), "expected src/b/index.ts, got {deps:?}");
+    assert!(
+        deps.contains(&a_idx),
+        "expected src/a/index.ts, got {deps:?}"
+    );
+    assert!(
+        deps.contains(&b_idx),
+        "expected src/b/index.ts, got {deps:?}"
+    );
 
     // Unresolved colliding basename must NOT cross-contaminate
     assert_eq!(
-        CrossFileResolver::resolve_target(
-            &consumer,
-            &PosixPath::new("index"),
-            &graph
-        ),
+        CrossFileResolver::resolve_target(&consumer, &PosixPath::new("index"), &graph),
         None
     );
 }
@@ -461,7 +463,11 @@ fn test_python_relative_and_multi_imports() {
     fs::create_dir_all(root.join("pkg/sub")).unwrap();
 
     fs::write(root.join("pkg/shared.py"), "def helper():\n    return 1\n").unwrap();
-    fs::write(root.join("pkg/sub/sibling.py"), "def ping():\n    return 2\n").unwrap();
+    fs::write(
+        root.join("pkg/sub/sibling.py"),
+        "def ping():\n    return 2\n",
+    )
+    .unwrap();
     fs::write(
         root.join("pkg/sub/main.py"),
         "import os, sys\nfrom . import sibling\nfrom ..shared import helper\n",

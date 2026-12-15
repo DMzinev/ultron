@@ -19,7 +19,6 @@ pub mod worktree;
 pub use abstraction::{
     analyze_diff_abstraction, AbstractionFinding, AbstractionLevel, DiffAbstractionReport,
 };
-pub use grounding::{evaluate_goal_grounding, GoalGroundingReport, GroundingLevel};
 pub use api_runner::{
     execute_api_runner, execute_api_runner_with_config, request_challenge_critique,
     request_challenge_critique_with_config, strip_diff_fences, ApiRunResult, ApiRunnerConfig,
@@ -39,6 +38,7 @@ pub use docs::{
 };
 pub use error::{HarnessError, Result};
 pub use gate::{evaluate_diff_gate, GateOptions};
+pub use grounding::{evaluate_goal_grounding, GoalGroundingReport, GroundingLevel};
 pub use hook::{
     install_pre_commit_hook, pre_commit_hook_status, uninstall_pre_commit_hook, HookStatus,
 };

@@ -536,10 +536,16 @@ fn test_cockpit_v6_chat_focus_settings_and_revision_invalidation() {
     assert_eq!(store.list_chat_messages("repo-1").unwrap().len(), 1);
 
     // Pin swap changes revision deterministically
-    store.set_focus_pin("repo-1", "src/a.rs", "file", true).unwrap();
+    store
+        .set_focus_pin("repo-1", "src/a.rs", "file", true)
+        .unwrap();
     let rev_pin_a = store.state_revision("repo-1").unwrap();
-    store.set_focus_pin("repo-1", "src/a.rs", "file", false).unwrap();
-    store.set_focus_pin("repo-1", "src/b.rs", "file", true).unwrap();
+    store
+        .set_focus_pin("repo-1", "src/a.rs", "file", false)
+        .unwrap();
+    store
+        .set_focus_pin("repo-1", "src/b.rs", "file", true)
+        .unwrap();
     let rev_pin_b = store.state_revision("repo-1").unwrap();
     assert_ne!(rev_pin_a, rev_pin_b);
 
@@ -561,7 +567,14 @@ fn test_cockpit_v6_chat_focus_settings_and_revision_invalidation() {
         .unwrap();
     store.approve_step_plan(&step.id).unwrap();
     store
-        .start_step("repo-1", &step.id, ExecutionMode::Worktree, Some("ultron/s1"), Some(".ultron/worktrees/s1"), None)
+        .start_step(
+            "repo-1",
+            &step.id,
+            ExecutionMode::Worktree,
+            Some("ultron/s1"),
+            Some(".ultron/worktrees/s1"),
+            None,
+        )
         .unwrap();
     let verdict = GateVerdict {
         passed: true,
@@ -577,7 +590,14 @@ fn test_cockpit_v6_chat_focus_settings_and_revision_invalidation() {
         .request_step_changes("repo-1", &step.id, "Flatten wrapper")
         .unwrap();
     let rerun = store
-        .start_step("repo-1", &step.id, ExecutionMode::Worktree, Some("ultron/s1"), Some(".ultron/worktrees/s1"), None)
+        .start_step(
+            "repo-1",
+            &step.id,
+            ExecutionMode::Worktree,
+            Some("ultron/s1"),
+            Some(".ultron/worktrees/s1"),
+            None,
+        )
         .unwrap();
     assert_eq!(rerun.status, StepStatus::Running);
     assert_eq!(rerun.human_feedback.as_deref(), Some("Flatten wrapper"));

@@ -1012,7 +1012,10 @@ allow_auto_edit = true
     assert_eq!(boot["settings"]["posture"], "plan");
     assert_eq!(boot["settings"]["strict_gate"], false);
     assert!(boot["chat"].as_array().unwrap().is_empty());
-    assert!(boot["status"].get("vision").is_none(), "status must not duplicate top-level vision");
+    assert!(
+        boot["status"].get("vision").is_none(),
+        "status must not duplicate top-level vision"
+    );
 
     // 2. Focus validation rejects traversal & globs with 400, pins valid file
     let bad_focus = client
@@ -1030,7 +1033,13 @@ allow_auto_edit = true
         .await
         .unwrap();
     assert_eq!(ok_focus.status(), StatusCode::OK);
-    assert_eq!(ok_focus.json::<Value>().await.unwrap()["pins"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        ok_focus.json::<Value>().await.unwrap()["pins"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
 
     // 3. Upload validation rejects traversal / dotfiles / reserved names / bad base64 -> 400
     for bad_payload in [
@@ -1045,7 +1054,11 @@ allow_auto_edit = true
             .send()
             .await
             .unwrap();
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "expected 400 for {bad_payload}");
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 for {bad_payload}"
+        );
     }
 
     // Valid upload (.md UTF-8 + base64 PDF needs_ocr)
@@ -1161,7 +1174,11 @@ allow_auto_edit = true
     assert_eq!(cut_resp.status(), StatusCode::OK);
 
     // 7. Lock vision, approve step, verify diff abstraction field + concurrent Run + Cancel does NOT deadlock!
-    client.post(format!("{base}/api/v1/vision/lock")).send().await.unwrap();
+    client
+        .post(format!("{base}/api/v1/vision/lock"))
+        .send()
+        .await
+        .unwrap();
     let step_id = pl_resp["steps"][0]["id"].as_str().unwrap().to_string();
     client
         .post(format!("{base}/api/v1/steps/{step_id}/approve-plan"))
@@ -1202,7 +1219,10 @@ allow_auto_edit = true
             .json()
             .await
             .unwrap();
-        if st_list.iter().any(|s| s.id == step_id && s.status == StepStatus::Running) {
+        if st_list
+            .iter()
+            .any(|s| s.id == step_id && s.status == StepStatus::Running)
+        {
             saw_running = true;
             break;
         }

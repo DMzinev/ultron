@@ -128,7 +128,11 @@ fn validate_upload_filename(raw: &str) -> Result<String> {
         ));
     }
     let has_bad_char = trimmed.chars().any(|c| {
-        c.is_control() || matches!(c, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*' | '\0')
+        c.is_control()
+            || matches!(
+                c,
+                '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*' | '\0'
+            )
     });
     if trimmed.starts_with('.')
         || trimmed.ends_with('.')
@@ -161,15 +165,12 @@ fn b64_nibble(b: u8) -> Result<u8> {
 }
 
 fn decode_base64_strict(input: &str) -> Result<Vec<u8>> {
-    let cleaned: Vec<u8> = input
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
-    if cleaned.len() % 4 != 0 {
+    let cleaned: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if !cleaned.len().is_multiple_of(4) {
         return Err(WebError::BadRequest("Invalid base64 payload length".into()));
     }
     let mut out = Vec::with_capacity((cleaned.len() / 4) * 3);
-    for (idx, chunk) in cleaned.chunks_exact(4).enumerate() {
+    for (idx, chunk) in cleaned.as_chunks::<4>().0.iter().enumerate() {
         let is_last = (idx + 1) * 4 == cleaned.len();
         let (a, b) = (b64_nibble(chunk[0])?, b64_nibble(chunk[1])?);
         out.push((a << 2) | (b >> 4));

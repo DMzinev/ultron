@@ -485,14 +485,9 @@ async fn test_request_challenge_critique_ok_error_malformed_and_missing_key() {
         model: "m".into(),
         max_retries: 0,
     };
-    let err = ultron_harness::request_challenge_critique_with_config(
-        &empty_cfg,
-        5,
-        "sys",
-        "usr",
-    )
-    .await
-    .unwrap_err();
+    let err = ultron_harness::request_challenge_critique_with_config(&empty_cfg, 5, "sys", "usr")
+        .await
+        .unwrap_err();
     assert!(err.to_string().contains("Missing API key"));
 
     // 2. 200 OK returns critique body
@@ -509,14 +504,9 @@ async fn test_request_challenge_critique_ok_error_malformed_and_missing_key() {
         model: "m".into(),
         max_retries: 0,
     };
-    let reply = ultron_harness::request_challenge_critique_with_config(
-        &ok_cfg,
-        5,
-        "sys",
-        "usr",
-    )
-    .await
-    .unwrap();
+    let reply = ultron_harness::request_challenge_critique_with_config(&ok_cfg, 5, "sys", "usr")
+        .await
+        .unwrap();
     srv_ok.await.unwrap();
     assert!(reply.contains("Pin src/pricing.rs first"));
 

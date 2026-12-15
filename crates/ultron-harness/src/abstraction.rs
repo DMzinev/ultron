@@ -49,7 +49,8 @@ pub struct DiffAbstractionReport {
 
 pub(crate) fn is_test_path(file: &PosixPath) -> bool {
     let low = file.as_str().to_ascii_lowercase();
-    low.split('/').any(|seg| matches!(seg, "tests" | "test" | "__tests__" | "spec"))
+    low.split('/')
+        .any(|seg| matches!(seg, "tests" | "test" | "__tests__" | "spec"))
         || low.contains(".test.")
         || low.contains(".spec.")
         || low.contains("_test.")
@@ -278,7 +279,9 @@ fn parse_into_graph(
         Ok(ext) => {
             clear_outgoing_edges(target_graph, file);
             target_graph.add_file(ext.record);
-            target_graph.symbols.insert(file.clone(), ext.symbols.clone());
+            target_graph
+                .symbols
+                .insert(file.clone(), ext.symbols.clone());
             (ext.symbols, ext.edges)
         }
         Err(_) => (Vec::new(), Vec::new()),
@@ -316,13 +319,23 @@ fn resolve_file_diff_texts(
     (is_added, base_src, new_src)
 }
 
-fn process_single_patched_file(
-    repo_root: &Path,
-    graph: &SystemGraph,
-    diff_text: &str,
-    file: &PosixPath,
+pub(crate) type ParsedDiffFiles = (
+    Vec<PatchedAstFile>,
+    HashMap<PosixPath, String>,
+    Vec<(String, usize)>,
+);
+
+struct PatchScanCtx<'a> {
+    repo_root: &'a Path,
+    graph: &'a SystemGraph,
+    diff_text: &'a str,
     diff_already_applied: bool,
     has_head: bool,
+}
+
+fn process_single_patched_file(
+    ctx: &PatchScanCtx<'_>,
+    file: &PosixPath,
     working_base_graph: &mut SystemGraph,
     working_new_graph: &mut SystemGraph,
 ) -> (Option<PatchedAstFile>, Option<(String, usize)>) {
@@ -330,21 +343,22 @@ fn process_single_patched_file(
         .extension()
         .map(Language::from_extension)
         .unwrap_or(Language::Unknown);
-    let deleted = is_file_deleted_in_diff(diff_text, file);
-    let patch = extract_file_patch(diff_text, file);
+    let deleted = is_file_deleted_in_diff(ctx.diff_text, file);
+    let patch = extract_file_patch(ctx.diff_text, file);
     if patch.is_none() && !deleted {
         return (None, None);
     }
 
-    let head_src = has_head
-        .then(|| load_head_file_content(repo_root, file))
+    let head_src = ctx
+        .has_head
+        .then(|| load_head_file_content(ctx.repo_root, file))
         .flatten();
-    let disk_src = std::fs::read_to_string(repo_root.join(file.to_path_buf())).ok();
+    let disk_src = std::fs::read_to_string(ctx.repo_root.join(file.to_path_buf())).ok();
     let (is_added_file, base_src, new_src) = resolve_file_diff_texts(
         patch.as_deref(),
         deleted,
-        diff_already_applied,
-        has_head,
+        ctx.diff_already_applied,
+        ctx.has_head,
         head_src,
         disk_src,
     );
@@ -364,20 +378,18 @@ fn process_single_patched_file(
         return (None, added);
     }
 
-    let added_meta =
-        (is_added_file && !is_test_path(file)).then(|| (file.as_str().to_string(), new_src.lines().count()));
+    let added_meta = (is_added_file && !is_test_path(file))
+        .then(|| (file.as_str().to_string(), new_src.lines().count()));
 
-    let (base_syms, base_edges) = if !base_src.is_empty()
-        || is_added_file
-        || (diff_already_applied && has_head)
-    {
-        parse_into_graph(working_base_graph, file, &base_src, lang)
-    } else {
-        (
-            graph.symbols.get(file).cloned().unwrap_or_default(),
-            Vec::new(),
-        )
-    };
+    let (base_syms, base_edges) =
+        if !base_src.is_empty() || is_added_file || (ctx.diff_already_applied && ctx.has_head) {
+            parse_into_graph(working_base_graph, file, &base_src, lang)
+        } else {
+            (
+                ctx.graph.symbols.get(file).cloned().unwrap_or_default(),
+                Vec::new(),
+            )
+        };
     let (new_syms, new_edges) = parse_into_graph(working_new_graph, file, &new_src, lang);
 
     (
@@ -395,34 +407,18 @@ fn process_single_patched_file(
 }
 
 fn collect_patched_ast_files(
-    repo_root: &Path,
-    graph: &SystemGraph,
-    diff_text: &str,
+    ctx: &PatchScanCtx<'_>,
     touched_files: &[PosixPath],
-    diff_already_applied: bool,
-    has_head: bool,
     working_base_graph: &mut SystemGraph,
     working_new_graph: &mut SystemGraph,
-) -> (
-    Vec<PatchedAstFile>,
-    HashMap<PosixPath, String>,
-    Vec<(String, usize)>,
-) {
+) -> ParsedDiffFiles {
     let mut patched_ast_files = Vec::new();
     let mut patched_src_map = HashMap::new();
     let mut new_non_test_files = Vec::new();
 
     for file in touched_files {
-        let (ast_opt, added_opt) = process_single_patched_file(
-            repo_root,
-            graph,
-            diff_text,
-            file,
-            diff_already_applied,
-            has_head,
-            working_base_graph,
-            working_new_graph,
-        );
+        let (ast_opt, added_opt) =
+            process_single_patched_file(ctx, file, working_base_graph, working_new_graph);
         if let Some(meta) = added_opt {
             new_non_test_files.push(meta);
         }
@@ -555,7 +551,7 @@ fn inspect_file_abstraction_findings(
     (single_use, passthrough, new_cx - base_cx)
 }
 
-fn classify_and_format_abstraction(
+struct AbstractionSummaryInput<'a> {
     single_use_abstractions: usize,
     passthrough_wrappers: usize,
     new_files_count: usize,
@@ -563,19 +559,26 @@ fn classify_and_format_abstraction(
     new_cycles: usize,
     file_sprawl: bool,
     net_lines_added: i32,
-    findings: &[AbstractionFinding],
-    culprits: &[String],
-    new_non_test_files: &[(String, usize)],
+    findings: &'a [AbstractionFinding],
+    culprits: &'a [String],
+    new_non_test_files: &'a [(String, usize)],
+}
+
+fn classify_and_format_abstraction(
+    input: &AbstractionSummaryInput<'_>,
 ) -> (AbstractionLevel, String, String, Option<String>) {
-    let is_over = (single_use_abstractions >= 1
-        && (passthrough_wrappers >= 1 || new_files_count >= 2))
-        || single_use_abstractions >= 2
-        || passthrough_wrappers >= 3
-        || file_sprawl
-        || new_cycles > 0;
+    let is_over = (input.single_use_abstractions >= 1
+        && (input.passthrough_wrappers >= 1 || input.new_files_count >= 2))
+        || input.single_use_abstractions >= 2
+        || input.passthrough_wrappers >= 3
+        || input.file_sprawl
+        || input.new_cycles > 0;
     let level = if is_over {
         AbstractionLevel::OverAbstracted
-    } else if single_use_abstractions == 1 || passthrough_wrappers >= 1 || complexity_delta >= 10 {
+    } else if input.single_use_abstractions == 1
+        || input.passthrough_wrappers >= 1
+        || input.complexity_delta >= 10
+    {
         AbstractionLevel::Layered
     } else {
         AbstractionLevel::Tight
@@ -589,26 +592,34 @@ fn classify_and_format_abstraction(
 
     let summary = match level {
         AbstractionLevel::Tight => format!(
-            "Tight, concrete edit ({net_lines_added:+} net lines, {new_files_count} new file(s), 0 speculative layers)."
+            "Tight, concrete edit ({:+} net lines, {} new file(s), 0 speculative layers).",
+            input.net_lines_added, input.new_files_count
         ),
         AbstractionLevel::Layered => format!(
-            "Adds {single_use_abstractions} new abstraction(s) and {passthrough_wrappers} pass-through wrapper(s) ({net_lines_added:+} net lines)."
+            "Adds {} new abstraction(s) and {} pass-through wrapper(s) ({:+} net lines).",
+            input.single_use_abstractions, input.passthrough_wrappers, input.net_lines_added
         ),
         AbstractionLevel::OverAbstracted => {
-            let preview: Vec<String> = findings.iter().take(2).map(|f| f.detail.clone()).collect();
+            let preview: Vec<String> = input
+                .findings
+                .iter()
+                .take(2)
+                .map(|f| f.detail.clone())
+                .collect();
             format!("Unnecessary indirection detected: {}.", preview.join("; "))
         }
     };
 
-    let flatten_prompt = (level != AbstractionLevel::Tight && !findings.is_empty()).then(|| {
-        let targets = if culprits.is_empty() {
-            new_non_test_files
+    let flatten_prompt = (level != AbstractionLevel::Tight && !input.findings.is_empty()).then(|| {
+        let targets = if input.culprits.is_empty() {
+            input
+                .new_non_test_files
                 .iter()
                 .map(|(f, _)| f.clone())
                 .collect::<Vec<_>>()
                 .join(", ")
         } else {
-            culprits.join(", ")
+            input.culprits.join(", ")
         };
         format!("Flatten and simplify these indirections directly into concrete code without speculative traits/wrappers: {targets}.")
     });
@@ -679,18 +690,19 @@ pub(crate) fn analyze_diff_abstraction_from_parsed(
         });
     }
 
-    let (level, label, summary, flatten_prompt) = classify_and_format_abstraction(
-        single_use_abstractions,
-        passthrough_wrappers,
-        new_files_count,
-        complexity_delta,
-        new_cycles,
-        file_sprawl,
-        net_lines_added,
-        &findings,
-        &culprits,
-        new_non_test_files,
-    );
+    let (level, label, summary, flatten_prompt) =
+        classify_and_format_abstraction(&AbstractionSummaryInput {
+            single_use_abstractions,
+            passthrough_wrappers,
+            new_files_count,
+            complexity_delta,
+            new_cycles,
+            file_sprawl,
+            net_lines_added,
+            findings: &findings,
+            culprits: &culprits,
+            new_non_test_files,
+        });
 
     DiffAbstractionReport {
         level,
@@ -715,8 +727,7 @@ pub fn analyze_diff_abstraction(
     diff_already_applied: bool,
 ) -> DiffAbstractionReport {
     let parsed = parse_unified_diff(diff_text);
-    let net_lines_added =
-        parsed.added_lines_count as i32 - parsed.deleted_lines_count as i32;
+    let net_lines_added = parsed.added_lines_count as i32 - parsed.deleted_lines_count as i32;
 
     if parsed.touched_files.is_empty() {
         return DiffAbstractionReport {
@@ -740,13 +751,16 @@ pub fn analyze_diff_abstraction(
 
     let mut working_base_graph = graph.clone();
     let mut working_new_graph = graph.clone();
-    let (patched_ast_files, patched_src_map, new_non_test_files) = collect_patched_ast_files(
+    let scan_ctx = PatchScanCtx {
         repo_root,
         graph,
         diff_text,
-        &parsed.touched_files,
         diff_already_applied,
         has_head,
+    };
+    let (patched_ast_files, patched_src_map, new_non_test_files) = collect_patched_ast_files(
+        &scan_ctx,
+        &parsed.touched_files,
         &mut working_base_graph,
         &mut working_new_graph,
     );

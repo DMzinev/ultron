@@ -2,6 +2,19 @@
 
 All notable changes to Ultron are documented in this file.
 
+## [3.0.0] - 2026-12-15
+
+### Single-Chat "Texting Ultron" Interface
+- Simplified the cockpit UI into one centered conversation view (`Ask` / `Plan` / `Build`), drag-and-drop and `@file` pills directly inside the composer, and inline task approval cards (`Approve`, `Edit`, `Cancel`, `Keep`, `Undo`).
+- Moved repository search, codebase health/dependency inspection, and local `.md` docs into a slide-over **Files & Health** drawer, and moved Light/Dark theme, Strict checks, Protected paths, Blocked imports, Git hook, and MCP setup into **Settings**.
+- Fixed `100vh` flex sizing so offline disconnect banners and toasts never overflow the viewport, suppressed abstract-score warnings on an empty composer, and added `oxlint` CI/local lint checks plus `scripts/verify-ultron.ps1`.
+
+### Real AST Graph, Docs Engine & Verification Integrity
+- Implemented real cross-file AST import resolution (Rust grouped/barrel/inline mods, TS/JS relative/re-export/require, Python relative/multi-imports), transitive blast radius, and honest complexity health scoring.
+- Added the local docs conversion engine (`.ultron/inbox` -> `.ultron/docs/*.md` + query-budgeted slicing) and Antigravity MCP auto-configuration with live focus-pin parity across MCP and Web APIs.
+- Added deterministic goal grounding, abstraction meter (with clean exemptions for TS `type` aliases and small Rust constructors), explicit file-path ranking in `propose_steps_with_focus`, honest 3-state verification checks (`pass` / `not_run` / `fail`), and exact scope-rule matching (`lifecycle.rs` vs circular dependency collision fix).
+- Eliminated workspace complexity hotspots (`0` complexity warnings `> 20`, `0` GodObjects) and verified zero clippy/fmt warnings across all 7 workspace crates.
+
 ## [2.2.0] - 2026-12-12
 
 ### Zero-Copy-Paste MCP ↔ Coding Agent Workflow

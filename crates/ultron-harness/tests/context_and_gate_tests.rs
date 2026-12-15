@@ -787,7 +787,8 @@ fn test_read_target_file_contents_rejects_escape_and_keeps_fitting_files() {
     fs::write(repo.join("src/binary.bin"), [0xff, 0xfe, 0x00]).unwrap();
 
     #[cfg(windows)]
-    let symlink_created = std::os::windows::fs::symlink_file(&outside, repo.join("src/leak.rs")).is_ok();
+    let symlink_created =
+        std::os::windows::fs::symlink_file(&outside, repo.join("src/leak.rs")).is_ok();
     #[cfg(unix)]
     let symlink_created = std::os::unix::fs::symlink(&outside, repo.join("src/leak.rs")).is_ok();
 
@@ -808,7 +809,10 @@ fn test_read_target_file_contents_rejects_escape_and_keeps_fitting_files() {
     assert!(!map.contains_key("src/large.rs"));
     assert!(!map.contains_key("src/binary.bin"));
     if symlink_created {
-        assert!(!map.contains_key("src/leak.rs"), "symlink escape must be blocked");
+        assert!(
+            !map.contains_key("src/leak.rs"),
+            "symlink escape must be blocked"
+        );
     }
     assert!(map.contains_key("src/small.rs"));
     // Even after hitting large.rs or budget pressure, fitting tail.rs is still included via `continue`
@@ -861,5 +865,9 @@ fn test_compile_surgical_context_with_focus_and_budget_trimming() {
         &slices,
     )
     .unwrap();
-    assert!(capped.packet_tokens <= 100, "capped tokens={} exceeded 100", capped.packet_tokens);
+    assert!(
+        capped.packet_tokens <= 100,
+        "capped tokens={} exceeded 100",
+        capped.packet_tokens
+    );
 }

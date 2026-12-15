@@ -31,8 +31,8 @@ pub use step_runner::{run_step, RunStepRequest};
 pub use steps::{
     abort_step, approve_step_plan, create_step, delete_step, gate_step, get_step_diff, list_steps,
     merge_step, post_propose_plan, post_step_feedback, rollback_step, update_step,
-    CreateStepRequest, GateStepRequest, MergeStepRequest, ProposePlanRequest,
-    StepFeedbackRequest, UpdateStepRequest,
+    CreateStepRequest, GateStepRequest, MergeStepRequest, ProposePlanRequest, StepFeedbackRequest,
+    UpdateStepRequest,
 };
 pub use vision::{
     get_vision, post_protect_file, post_vision_lock, post_vision_unlock, put_vision,

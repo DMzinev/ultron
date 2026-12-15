@@ -19,7 +19,11 @@ const INDEX_FILES: &[&str] = &[
 ];
 
 fn is_package_index_file(path: &PosixPath) -> bool {
-    let base = path.as_str().split('/').next_back().unwrap_or(path.as_str());
+    let base = path
+        .as_str()
+        .split('/')
+        .next_back()
+        .unwrap_or(path.as_str());
     INDEX_FILES.contains(&base)
 }
 
@@ -114,7 +118,11 @@ impl ResolverIndex {
             insert_unique(&mut unambiguous_basenames, stem.to_string(), file_path);
             insert_unique(&mut unambiguous_basenames, path_str.to_string(), file_path);
 
-            if let Some(first_seg) = path_str.contains('/').then(|| path_str.split('/').next()).flatten() {
+            if let Some(first_seg) = path_str
+                .contains('/')
+                .then(|| path_str.split('/').next())
+                .flatten()
+            {
                 if !first_seg.is_empty() {
                     internal_roots.insert(first_seg.to_string());
                 }

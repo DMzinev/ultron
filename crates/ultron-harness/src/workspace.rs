@@ -276,7 +276,8 @@ impl HarnessWorkspace {
             Ok(s) => s,
             Err(err) => {
                 if mode == ExecutionMode::Worktree && !wt_existed_before {
-                    let _ = WorktreeManager::new(self.repo_root.clone()).remove_worktree(&target.id);
+                    let _ =
+                        WorktreeManager::new(self.repo_root.clone()).remove_worktree(&target.id);
                 }
                 return Err(err.into());
             }
@@ -303,7 +304,10 @@ impl HarnessWorkspace {
 
     /// Collect pinned focus files (read-only) and query-matched `.ultron/docs` slices for `step`.
     pub fn compile_focus_and_doc_context(&self, step: &PlanStep) -> (Vec<String>, Vec<DocSlice>) {
-        let pins = self.store.list_focus_pins(&self.repo_id).unwrap_or_default();
+        let pins = self
+            .store
+            .list_focus_pins(&self.repo_id)
+            .unwrap_or_default();
         let mut pinned_files = Vec::new();
         let mut pinned_doc_terms = Vec::new();
         for pin in pins {
@@ -313,7 +317,12 @@ impl HarnessWorkspace {
                 pinned_files.push(pin.path);
             }
         }
-        let query = format!("{} {} {}", step.title, step.intent, pinned_doc_terms.join(" "));
+        let query = format!(
+            "{} {} {}",
+            step.title,
+            step.intent,
+            pinned_doc_terms.join(" ")
+        );
         let doc_slices = slice_docs_for_query(&self.repo_root, &query, 1200)
             .map(|r| r.slices)
             .unwrap_or_default();

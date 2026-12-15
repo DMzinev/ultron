@@ -47,7 +47,10 @@ fn compile_step_focus_packet(
     vision: &VisionDoc,
     step: &PlanStep,
 ) -> Result<SurgicalPacket> {
-    let pins = state.store.list_focus_pins(&state.repo_id).unwrap_or_default();
+    let pins = state
+        .store
+        .list_focus_pins(&state.repo_id)
+        .unwrap_or_default();
     let mut pinned_files = Vec::new();
     let mut pinned_doc_terms = Vec::new();
     for pin in pins {
@@ -57,7 +60,12 @@ fn compile_step_focus_packet(
             pinned_files.push(pin.path);
         }
     }
-    let query = format!("{} {} {}", step.title, step.intent, pinned_doc_terms.join(" "));
+    let query = format!(
+        "{} {} {}",
+        step.title,
+        step.intent,
+        pinned_doc_terms.join(" ")
+    );
     let doc_slices = slice_docs_for_query(&state.repo_root, &query, 1200)
         .map(|r| r.slices)
         .unwrap_or_default();
@@ -128,7 +136,10 @@ async fn acquire_step_worktree(
         }
     };
 
-    Ok((std::path::PathBuf::from(wt_path_for_run), started.started_at))
+    Ok((
+        std::path::PathBuf::from(wt_path_for_run),
+        started.started_at,
+    ))
 }
 
 async fn execute_step_backend(
@@ -159,11 +170,8 @@ async fn execute_step_backend(
     let step_id_for_pid = step.id.clone();
     let outcome = tokio::task::spawn_blocking(move || {
         execute_runner_with_pid_hook(&run_req, &cfg_clone, |pid| {
-            let _ = store_for_pid.update_step_runner_pid(
-                &repo_id_for_pid,
-                &step_id_for_pid,
-                Some(pid),
-            );
+            let _ =
+                store_for_pid.update_step_runner_pid(&repo_id_for_pid, &step_id_for_pid, Some(pid));
         })
     })
     .await
@@ -311,7 +319,9 @@ pub async fn run_step(
         match execute_step_backend(&state, &runner, run_req, &cfg, &graph, &vision, &step).await {
             Ok(tails) => tails,
             Err(err) => {
-                if let Some(conflict) = recover_failed_run(&state, &step.id, &run_token, &wt_path).await {
+                if let Some(conflict) =
+                    recover_failed_run(&state, &step.id, &run_token, &wt_path).await
+                {
                     return Err(conflict);
                 }
                 return Err(err);
@@ -328,8 +338,14 @@ pub async fn run_step(
     let wt_path_diff = wt_path.clone();
     let (diff_text, verdict) = tokio::task::spawn_blocking(move || -> ultron_harness::Result<_> {
         let diff = WorktreeManager::capture_worktree_diff(&wt_path_diff)?;
-        let verdict =
-            evaluate_diff_gate(&wt_path_diff, &graph, &vision, &step_for_gate, &diff, &gate_opts)?;
+        let verdict = evaluate_diff_gate(
+            &wt_path_diff,
+            &graph,
+            &vision,
+            &step_for_gate,
+            &diff,
+            &gate_opts,
+        )?;
         Ok((diff, verdict))
     })
     .await

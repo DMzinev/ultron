@@ -5,9 +5,7 @@ use std::path::Path;
 
 use globset::GlobSet;
 use serde::{Deserialize, Serialize};
-use ultron_core::{
-    calculate_blast_radius, PosixPath, StructuralRule, SystemGraph, VisionDoc,
-};
+use ultron_core::{calculate_blast_radius, PosixPath, StructuralRule, SystemGraph, VisionDoc};
 
 use crate::context::{
     compile_glob_set, detect_verify_command, extract_positive_keywords, has_glob_meta,
@@ -205,7 +203,7 @@ fn build_grounding_reasons(
     reasons
 }
 
-fn classify_and_score_grounding(
+struct GroundingSignals {
     empty_graph_and_unanchored: bool,
     no_signals_found: bool,
     has_verify_cmd: bool,
@@ -215,33 +213,38 @@ fn classify_and_score_grounding(
     has_suggestions: bool,
     has_symbols_or_docs: bool,
     blast_radius_files: usize,
+}
+
+fn classify_and_score_grounding(
+    sig: &GroundingSignals,
 ) -> (GroundingLevel, u8, &'static str, &'static str) {
-    let is_too_abstract =
-        empty_graph_and_unanchored || no_signals_found || (has_wildcard_only && !has_verify_cmd);
+    let is_too_abstract = sig.empty_graph_and_unanchored
+        || sig.no_signals_found
+        || (sig.has_wildcard_only && !sig.has_verify_cmd);
     let level = if is_too_abstract {
         GroundingLevel::TooAbstract
-    } else if anchored_len > 0
-        && has_verify_cmd
-        && !has_wildcard_only
-        && !protected_overlap
-        && blast_radius_files <= 15
+    } else if sig.anchored_len > 0
+        && sig.has_verify_cmd
+        && !sig.has_wildcard_only
+        && !sig.protected_overlap
+        && sig.blast_radius_files <= 15
     {
         GroundingLevel::Concrete
     } else {
         GroundingLevel::NeedsFocus
     };
 
-    let mut score: i32 = if anchored_len > 0 {
+    let mut score: i32 = if sig.anchored_len > 0 {
         40
-    } else if has_suggestions {
+    } else if sig.has_suggestions {
         15
     } else {
         0
     };
-    score += i32::from(has_verify_cmd) * 25;
-    score += i32::from(has_symbols_or_docs) * 15;
-    score += i32::from(!has_wildcard_only) * 10;
-    score += i32::from(!protected_overlap && blast_radius_files <= 15) * 10;
+    score += i32::from(sig.has_verify_cmd) * 25;
+    score += i32::from(sig.has_symbols_or_docs) * 15;
+    score += i32::from(!sig.has_wildcard_only) * 10;
+    score += i32::from(!sig.protected_overlap && sig.blast_radius_files <= 15) * 10;
 
     let (label, rec) = match level {
         GroundingLevel::Concrete => (
@@ -250,9 +253,9 @@ fn classify_and_score_grounding(
         ),
         GroundingLevel::NeedsFocus => (
             "Needs Focus",
-            if has_suggestions {
+            if sig.has_suggestions {
                 "Pin the suggested focus file(s) so the agent stays anchored before editing."
-            } else if !has_verify_cmd {
+            } else if !sig.has_verify_cmd {
                 "Add a test command so changes are verified automatically."
             } else {
                 "Tighten wildcard scope or clear protected overlaps before building."
@@ -306,8 +309,7 @@ pub fn evaluate_goal_grounding(
     let (anchored_set, has_wildcard_only, protected_overlap) =
         collect_anchored_scope(graph, &protected_set, allowed_files, &norm_pins);
     let keywords = extract_positive_keywords(trimmed_goal);
-    let suggested_files =
-        suggest_files_for_goal(graph, &protected_set, &anchored_set, &keywords);
+    let suggested_files = suggest_files_for_goal(graph, &protected_set, &anchored_set, &keywords);
 
     let sym_scan_files: Vec<PosixPath> = if !anchored_set.is_empty() {
         anchored_set.iter().cloned().collect()
@@ -341,17 +343,19 @@ pub fn evaluate_goal_grounding(
         blast_radius_files,
         matched_docs.len(),
     );
-    let (level, score, label, recommendation) = classify_and_score_grounding(
-        graph.files.is_empty() && anchored_set.is_empty(),
-        anchored_set.is_empty() && matched_symbols.is_empty() && matched_docs.is_empty(),
+    let (level, score, label, recommendation) = classify_and_score_grounding(&GroundingSignals {
+        empty_graph_and_unanchored: graph.files.is_empty() && anchored_set.is_empty(),
+        no_signals_found: anchored_set.is_empty()
+            && matched_symbols.is_empty()
+            && matched_docs.is_empty(),
         has_verify_cmd,
         has_wildcard_only,
         protected_overlap,
-        anchored_set.len(),
-        !suggested_files.is_empty(),
-        !matched_symbols.is_empty() || !matched_docs.is_empty(),
+        anchored_len: anchored_set.len(),
+        has_suggestions: !suggested_files.is_empty(),
+        has_symbols_or_docs: !matched_symbols.is_empty() || !matched_docs.is_empty(),
         blast_radius_files,
-    );
+    });
 
     GoalGroundingReport {
         level,

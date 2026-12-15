@@ -88,7 +88,8 @@ pub async fn post_propose_plan(
         .map(|p| p.path)
         .collect();
     let graph = state.graph.read().await;
-    let proposals = propose_steps_with_focus(&state.repo_root, &graph, &vision, goal, &pinned_files);
+    let proposals =
+        propose_steps_with_focus(&state.repo_root, &graph, &vision, goal, &pinned_files);
     drop(graph);
 
     let mut created_steps = Vec::with_capacity(proposals.len());
@@ -326,8 +327,7 @@ pub async fn get_step_diff(
             let diff = WorktreeManager::capture_worktree_diff(&diff_root_clone)?;
             let parsed = parse_unified_diff(&diff);
             let summary = summarize_diff_changes(&diff_root_clone, &graph_clone, &diff, true);
-            let abstraction =
-                analyze_diff_abstraction(&diff_root_clone, &graph_clone, &diff, true);
+            let abstraction = analyze_diff_abstraction(&diff_root_clone, &graph_clone, &diff, true);
             Ok((diff, parsed, summary, abstraction))
         })
         .await

@@ -140,9 +140,9 @@ fn protected_patterns_and_set(vision: &VisionDoc) -> (Vec<String>, GlobSet) {
     (patterns, set)
 }
 
-fn collect_connected_paths<'a>(
+fn collect_connected_paths(
     items: impl IntoIterator<Item = PosixPath>,
-    graph: &'a SystemGraph,
+    graph: &SystemGraph,
 ) -> Vec<String> {
     items
         .into_iter()
@@ -595,11 +595,7 @@ fn classify_blocking_reason(low: &str) -> (bool, bool, bool, bool) {
         "vision is unlocked",
         "vision file .ultron/vision.md",
     ]);
-    let deps = matches_any(&[
-        "circular dependency",
-        "import cycle",
-        "circular import",
-    ]);
+    let deps = matches_any(&["circular dependency", "import cycle", "circular import"]);
     let tests = matches_any(&["verification command", "verify_cmd"]);
     (scope, rules, deps, tests)
 }
@@ -869,7 +865,9 @@ pub fn propose_steps_with_focus(
     let goal_lower = goal.to_ascii_lowercase().replace('\\', "/");
     let mut scored: Vec<(usize, String, Vec<String>)> = non_protected
         .iter()
-        .filter_map(|path| score_proposal_candidate(graph, path, &goal_lower, &keywords, &safe_pinned))
+        .filter_map(|path| {
+            score_proposal_candidate(graph, path, &goal_lower, &keywords, &safe_pinned)
+        })
         .collect();
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
@@ -902,9 +900,9 @@ pub fn propose_steps_with_focus(
         entry.2.extend(terms);
     }
 
-    let mut ranked_areas: Vec<(String, (usize, Vec<String>, BTreeSet<String>))> =
-        by_area.into_iter().collect();
-    ranked_areas.sort_by(|a, b| b.1.0.cmp(&a.1.0).then_with(|| a.0.cmp(&b.0)));
+    type AreaGroup = (usize, Vec<String>, BTreeSet<String>);
+    let mut ranked_areas: Vec<(String, AreaGroup)> = by_area.into_iter().collect();
+    ranked_areas.sort_by(|a, b| b.1 .0.cmp(&a.1 .0).then_with(|| a.0.cmp(&b.0)));
 
     let groups: Vec<(String, Vec<String>, Vec<String>)> = ranked_areas
         .into_iter()

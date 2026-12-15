@@ -12,7 +12,8 @@ use ultron_core::{
 use ultron_parser::{parse_source, CrossFileResolver};
 
 use crate::abstraction::{
-    analyze_diff_abstraction_from_parsed, is_test_path, AbstractionLevel, PatchedAstFile,
+    analyze_diff_abstraction_from_parsed, is_test_path, AbstractionLevel, ParsedDiffFiles,
+    PatchedAstFile,
 };
 use crate::context::{compile_glob_set, detect_verify_command};
 use crate::diff::{
@@ -100,9 +101,8 @@ fn detect_python_except_pass(
         .iter()
         .map(|(_, t)| t.trim())
         .find(|t| !t.is_empty() && !t.starts_with('#'));
-    matches!(next_non_empty, Some("pass" | "...")).then(|| {
-        format!("Silent error suppression in '{file}' line {line_no}: `{trimmed} pass`")
-    })
+    matches!(next_non_empty, Some("pass" | "..."))
+        .then(|| format!("Silent error suppression in '{file}' line {line_no}: `{trimmed} pass`"))
 }
 
 fn detect_empty_catch_block(
@@ -282,11 +282,7 @@ fn collect_gate_parsed_files(
     touched_files: &[PosixPath],
     diff_already_applied: bool,
     working_graph: &mut SystemGraph,
-) -> Result<(
-    Vec<PatchedAstFile>,
-    HashMap<PosixPath, String>,
-    Vec<(String, usize)>,
-)> {
+) -> Result<ParsedDiffFiles> {
     let mut ast_files = Vec::new();
     let mut src_map = HashMap::new();
     let mut new_non_test_files = Vec::new();

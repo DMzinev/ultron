@@ -48,9 +48,12 @@ impl McpInstaller {
                 .ok()
                 .map(|h| (h.join(".codex").join("config.toml"), true)),
             "claude-desktop" | "claude" => claude_desktop_global_path().ok().map(|p| (p, true)),
-            "antigravity" => resolve_home_dir()
-                .ok()
-                .map(|h| (h.join(".gemini").join("config").join("mcp_config.json"), true)),
+            "antigravity" => resolve_home_dir().ok().map(|h| {
+                (
+                    h.join(".gemini").join("config").join("mcp_config.json"),
+                    true,
+                )
+            }),
             _ => None,
         }
     }
