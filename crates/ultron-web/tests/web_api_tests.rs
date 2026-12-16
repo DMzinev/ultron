@@ -1196,6 +1196,18 @@ allow_auto_edit = true
         .await
         .unwrap();
     assert_eq!(pre_diff["abstraction"], Value::Null);
+    assert!(
+        pre_diff["human_summary"]["headline"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "diff must include plain human_summary.headline"
+    );
+    assert!(
+        pre_diff["human_summary"]["next_action"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "diff must include plain human_summary.next_action"
+    );
 
     // Start slow_runner in background, wait until Running, then Cancel immediately -> must finish cleanly!
     let base_clone = base.clone();
@@ -1257,6 +1269,84 @@ allow_auto_edit = true
         .await
         .unwrap();
     assert_eq!(clr.status(), StatusCode::OK);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn test_translator_clarity_gate_blocks_vague_build_without_wasted_step() {
+    let temp = TempRepo::new("clarity-gate");
+    let repo = temp.path();
+    init_rust_git_repo(repo);
+    write_starter_vision(repo);
+
+    let (base, server) = spawn_test_server(repo).await;
+    let client = reqwest::Client::new();
+
+    // Vague Build prompt with zero pinned files must ask for clarification and create 0 steps
+    let vague_resp: Value = client
+        .post(format!("{base}/api/v1/cockpit/prompt"))
+        .json(&json!({ "message": "make it better somehow", "posture": "build" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(vague_resp["steps"].as_array().unwrap().is_empty());
+    assert_eq!(vague_resp["translation"]["clarity"], "needs_clarification");
+    assert!(vague_resp["translation"]["plain_understanding"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
+    assert!(vague_resp["translation"]["technical_spec"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
+    let vague_meta: Value = serde_json::from_str(
+        vague_resp["assistant_message"]["metadata_json"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(vague_meta["needs_clarification"], true);
+
+    // Concrete prompt naming an indexed file creates a Ready draft with translation attached
+    let ready_resp: Value = client
+        .post(format!("{base}/api/v1/cockpit/prompt"))
+        .json(&json!({ "message": "crash in lib.rs", "posture": "build" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ready_resp["translation"]["clarity"], "ready");
+    assert_eq!(ready_resp["steps"].as_array().unwrap().len(), 1);
+    let created_step = &ready_resp["steps"][0];
+    assert_eq!(created_step["title"], "Crash in lib.rs");
+    let primary_target = ready_resp["translation"]["target_files"][0]
+        .as_str()
+        .unwrap();
+    assert!(
+        created_step["allowed_files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some(primary_target)),
+        "Build step must cover primary translator target {primary_target}, got {:?}",
+        created_step["allowed_files"]
+    );
+    let sid = created_step["id"].as_str().unwrap();
+    let diff_json: Value = client
+        .get(format!("{base}/api/v1/steps/{sid}/diff"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(diff_json["human_summary"]["headline"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
 
     server.abort();
 }

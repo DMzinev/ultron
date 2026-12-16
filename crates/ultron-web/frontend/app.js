@@ -180,6 +180,31 @@ function renderThread(scrollBottom = false) {
   if (scrollBottom || nearBottom) listEl.scrollTop = listEl.scrollHeight;
 }
 
+function renderTranslationExtras(meta) {
+  const t = meta.translation;
+  const parts = [];
+  if (t?.mapped_terms?.length) {
+    const pills = t.mapped_terms
+      .slice(0, 4)
+      .map(([slang, tech]) => `<span class="badge neutral">${esc(slang)} → ${esc(tech)}</span>`)
+      .join("");
+    parts.push(`<div class="chip-row">${pills}</div>`);
+  }
+  if (meta.needs_clarification && meta.suggested_files?.length) {
+    const sugg = meta.suggested_files
+      .map((f) => `<button type="button" class="chip" data-pin-file="${esc(f)}">+ @${esc(f)}</button>`)
+      .join("");
+    parts.push(`<div class="chip-row">${sugg}</div>`);
+  }
+  if (t?.technical_spec) {
+    const targets = t.target_files?.length
+      ? `<div class="mono muted">${t.target_files.map(esc).join(", ")}</div>`
+      : "";
+    parts.push(`<details><summary class="small muted">Technical brief for AI</summary><div class="scope-box small stack tight-gap"><div>${esc(t.technical_spec)}</div>${targets}</div></details>`);
+  }
+  return parts.join("");
+}
+
 function renderThreadMessage(m, stepsById) {
   const meta = parseMeta(m.metadata_json);
   const stepCards = (meta.step_ids || [])
@@ -206,6 +231,7 @@ function renderThreadMessage(m, stepsById) {
       <button type="button" class="cut-btn" title="Remove message" data-cut-msg="${m.id}">×</button>
     </div>
     <div class="msg-body">${esc(m.content)}</div>
+    ${renderTranslationExtras(meta)}
     ${stepCards ? `<div class="stack">${stepCards}</div>` : ""}
   </div>`;
 }
@@ -290,6 +316,21 @@ function renderScopeEditor(active, editing) {
   </div>`;
 }
 
+function renderHumanSummaryBox(hs) {
+  if (!hs?.headline) return "";
+  const changed = hs.what_changed?.length
+    ? `<div class="small">${hs.what_changed.map((x) => `<div>• ${esc(x)}</div>`).join("")}</div>`
+    : "";
+  const issues = hs.plain_issues?.length
+    ? `<div class="warn-banner">${hs.plain_issues.map((x) => `<div>• ${esc(x)}</div>`).join("")}</div>`
+    : "";
+  return `<div class="scope-box stack tight-gap">
+    <div><strong>${esc(hs.headline)}</strong></div>
+    ${changed}${issues}
+    <div class="small muted">${esc(hs.next_action || "")}</div>
+  </div>`;
+}
+
 function renderStepDetails(active, diff, actions, editing) {
   const [lbl, cls] = statusMeta(active.status);
   const scopeChips = (active.allowed_files || []).map((f) => `<span class="badge neutral mono">${esc(f)}</span>`).join("");
@@ -300,7 +341,9 @@ function renderStepDetails(active, diff, actions, editing) {
   const absBox = abs && abs.level !== "tight"
     ? `<div class="scope-box stack tight-gap"><div class="row between"><strong>Complexity note</strong><span class="badge ${absCls}">${esc(abs.label)}</span></div><div class="small">${esc(abs.summary)}</div>${absBtn}</div>`
     : "";
-  const checks = diff?.checks?.length ? `<div class="stack tight-gap">${renderStepChecks(diff.checks)}</div>` : "";
+  const checks = diff?.plain_checks?.length
+    ? `<details data-detail-key="checks"><summary class="small muted">Technical checks (${diff.plain_checks.length})</summary><div class="stack tight-gap">${renderStepChecks(diff.plain_checks)}</div></details>`
+    : "";
   const diffHtml = renderStepDiffHtml(diff);
   const diffBlock = diffHtml ? `<details data-detail-key="diff"><summary class="small muted">Changes</summary><pre class="diff-box">${diffHtml}</pre></details>` : "";
   const promptFallback = diff?.agent_prompt ? `<details data-detail-key="prompt"><summary class="small muted">Manual prompt for AI</summary><pre class="code-box">${esc(diff.agent_prompt)}</pre></details>` : "";
@@ -313,7 +356,22 @@ function renderStepDetails(active, diff, actions, editing) {
       <div class="row"><strong>Files:</strong> ${scopeChips || `<span class="muted">none</span>`}</div>
       <div><strong>Check:</strong> ${verifyLabel}</div>
     </div>
-    ${renderScopeEditor(active, editing)}${checks}${absBox}${diffBlock}${promptFallback}`;
+    ${renderScopeEditor(active, editing)}${renderHumanSummaryBox(diff?.human_summary)}${checks}${absBox}${diffBlock}${promptFallback}`;
+}
+
+function collectChatStepIds(chat) {
+  const ids = new Set();
+  for (const m of chat || []) {
+    for (const sid of parseMeta(m.metadata_json).step_ids || []) ids.add(sid);
+  }
+  return ids;
+}
+
+function shouldShowQueuePanel(queue, chatStepIds) {
+  if (queue.length === 0) return false;
+  if (state.editingStepId) return true;
+  if (queue.some((s) => String(s.status || "").toLowerCase() !== "draft")) return true;
+  return queue.some((s) => !chatStepIds.has(s.id));
 }
 
 function renderActiveStep() {
@@ -322,8 +380,9 @@ function renderActiveStep() {
   const card = $("activeStepCard");
   if (!c) return;
   const { queue, active } = pickSelectedStep(c.steps || []);
-  panel.classList.toggle("hidden", queue.length === 0);
-  if (!active) {
+  const showPanel = shouldShowQueuePanel(queue, collectChatStepIds(c.chat));
+  panel.classList.toggle("hidden", !showPanel);
+  if (!active || !showPanel) {
     card.innerHTML = "";
     return;
   }
@@ -340,7 +399,7 @@ function renderActiveStep() {
   const openKeys = openDetailsKeys(card);
   const runners = c.status?.runners || [];
   const editing = state.editingStepId === active.id && String(active.status || "").toLowerCase() === "draft";
-  const diff = state.diff && state.diff.step?.id === active.id ? state.diff : null;
+  const diff = state.diff && state.diff.step_id === active.id ? state.diff : null;
   card.innerHTML = renderStepDetails(active, diff, buildStepActions(active, runners, editing), editing);
   restoreDetailsKeys(card, openKeys);
 }
@@ -367,12 +426,13 @@ function renderComposerMeta(c) {
     return;
   }
   if (g) {
-    const cls = g.label === "concrete" ? "ok" : g.label === "broad" ? "warn" : "err";
+    const [badgeText, cls] = g.level === "concrete" ? ["Focused", "ok"]
+      : g.level === "needs_focus" ? ["Narrow down", "warn"] : ["Clarify", "neutral"];
     const sugg = (g.suggested_files || [])
       .map((f) => `<button type="button" class="chip" data-pin-file="${esc(f)}">+ @${esc(f)}</button>`)
       .join("");
     gBar.classList.remove("hidden");
-    gBar.innerHTML = `<span><span class="badge ${cls}">${esc(g.label)}</span> ${esc(g.recommendation)}</span>${sugg ? `<div class="chip-row">${sugg}</div>` : ""}`;
+    gBar.innerHTML = `<span><span class="badge ${cls}">${esc(badgeText)}</span> ${esc(g.recommendation)}</span>${sugg ? `<div class="chip-row">${sugg}</div>` : ""}`;
     return;
   }
   gBar.classList.add("hidden");
@@ -394,10 +454,12 @@ function renderAttachedDocs(docs, pinSet) {
     ? `<span class="muted">No docs attached yet. Drop files in the chat box to embed.</span>`
     : docs.map((d) => {
       const isDocPin = pinSet.has(d.doc_path);
+      const [docLbl, docCls] = d.status === "ok" ? ["Ready", "ok"]
+        : d.status === "needs_ocr" ? ["Needs OCR", "warn"] : ["Unsupported", "warn"];
       return `<div class="row between">
         <span class="mono">${esc(d.doc_path)}</span>
         <div class="row">
-          <span class="badge ${d.status === "ok" ? "ok" : "warn"}">${esc(d.status)} · ${d.md_tokens}t</span>
+          <span class="badge ${docCls}">${esc(docLbl)}</span>
           <button type="button" class="btn small-btn ${isDocPin ? "primary" : "secondary"}" data-toggle-pin="${esc(d.doc_path)}" data-pin-kind="doc" data-next-pin="${!isDocPin}">${isDocPin ? "Pinned" : "Pin"}</button>
         </div>
       </div>`;

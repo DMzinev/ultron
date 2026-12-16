@@ -107,6 +107,7 @@ textarea { resize: vertical; }
 
 .warn-btn { width: 100%; text-align: left; background: var(--warn-bg); color: var(--warn-fg); cursor: pointer; font: inherit; border: 1px solid rgba(180, 83, 9, 0.25); border-radius: 8px; padding: 7px 9px; font-size: 0.8rem; transition: border-color var(--ease); }
 .warn-btn:hover { border-color: var(--accent); }
+.warn-banner { background: var(--warn-bg); color: var(--warn-fg); border: 1px solid rgba(180, 83, 9, 0.25); border-radius: 8px; padding: 7px 9px; font-size: 0.81rem; }
 .offline-banner { flex-shrink: 0; padding: 7px 14px; background: var(--err-bg); color: var(--err-fg); font-weight: 600; font-size: 0.82rem; text-align: center; border-bottom: 1px solid var(--border); }
 .toast { flex-shrink: 0; max-width: 780px; width: calc(100% - 32px); margin: 6px auto 0; padding: 7px 12px; border-radius: 8px; font-weight: 600; font-size: 0.82rem; }
 

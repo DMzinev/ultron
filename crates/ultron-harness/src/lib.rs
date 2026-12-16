@@ -13,6 +13,7 @@ pub mod hook;
 pub mod human;
 pub mod renderers;
 pub mod runner;
+pub mod translator;
 pub mod workspace;
 pub mod worktree;
 
@@ -50,6 +51,10 @@ pub use human::{
 pub use renderers::{format_structural_rule, render_packet, PacketFormat};
 pub use runner::{
     execute_runner, execute_runner_with_pid_hook, RunnerOutcome, RunnerRequest, BUILTIN_CLI_RUNNERS,
+};
+pub use translator::{
+    refine_intent_with_api, translate_technical_result, translate_user_intent, HumanResultSummary,
+    IntentClarity, TranslatedIntent,
 };
 pub use workspace::{
     read_target_file_contents, step_diff_root, ClaimOutcome, GateStepOutcome, HarnessWorkspace,

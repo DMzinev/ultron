@@ -12,7 +12,7 @@ use ultron_core::{PlanStep, StepStatus, StructuralRule, TelemetryEvent, VisionDo
 use ultron_harness::{
     analyze_diff_abstraction, detect_verify_command, evaluate_diff_gate, humanize_gate_verdict,
     parse_unified_diff, propose_steps_with_focus, step_diff_root, summarize_diff_changes,
-    GateOptions, HarnessConfig, HarnessWorkspace, WorktreeManager,
+    translate_technical_result, GateOptions, HarnessConfig, HarnessWorkspace, WorktreeManager,
 };
 use ultron_store::NewStep;
 
@@ -292,6 +292,8 @@ pub async fn get_step_diff(
         .unwrap_or_default();
 
     if !matches!(step.status, StepStatus::Running | StepStatus::Gated) {
+        let human_summary =
+            translate_technical_result(&step, step.last_gate.as_ref(), &plain_checks, &[], None);
         return Ok(Json(json!({
             "step_id": step.id,
             "diff": "",
@@ -299,6 +301,7 @@ pub async fn get_step_diff(
             "change_summary": [],
             "plain_checks": plain_checks,
             "abstraction": Value::Null,
+            "human_summary": human_summary,
             "agent_prompt": agent_prompt,
             "agent_summary": step.agent_summary,
             "human_feedback": step.human_feedback,
@@ -307,6 +310,8 @@ pub async fn get_step_diff(
 
     let diff_root = step_diff_root(&state.repo_root, &step);
     if !diff_root.exists() {
+        let human_summary =
+            translate_technical_result(&step, step.last_gate.as_ref(), &plain_checks, &[], None);
         return Ok(Json(json!({
             "step_id": step.id,
             "diff": "",
@@ -314,6 +319,7 @@ pub async fn get_step_diff(
             "change_summary": [],
             "plain_checks": plain_checks,
             "abstraction": Value::Null,
+            "human_summary": human_summary,
             "agent_prompt": agent_prompt,
             "agent_summary": step.agent_summary,
             "human_feedback": step.human_feedback,
@@ -332,6 +338,13 @@ pub async fn get_step_diff(
         })
         .await
         .map_err(|e| WebError::Internal(e.to_string()))??;
+    let human_summary = translate_technical_result(
+        &step,
+        step.last_gate.as_ref(),
+        &plain_checks,
+        &change_summary,
+        Some(&abstraction),
+    );
 
     Ok(Json(json!({
         "step_id": step.id,
@@ -340,6 +353,7 @@ pub async fn get_step_diff(
         "change_summary": change_summary,
         "plain_checks": plain_checks,
         "abstraction": abstraction,
+        "human_summary": human_summary,
         "agent_prompt": agent_prompt,
         "agent_summary": step.agent_summary,
         "human_feedback": step.human_feedback,
@@ -377,22 +391,33 @@ pub async fn gate_step(
     };
 
     let step_for_gate = step.clone();
-    let (diff_text, verdict) = tokio::task::spawn_blocking(move || -> ultron_harness::Result<_> {
-        let diff = WorktreeManager::capture_worktree_diff(&diff_root)?;
-        let verdict = evaluate_diff_gate(
-            &diff_root,
-            &graph,
-            &vision,
-            &step_for_gate,
-            &diff,
-            &gate_opts,
-        )?;
-        Ok((diff, verdict))
-    })
-    .await
-    .map_err(|e| WebError::Internal(e.to_string()))??;
+    let (diff_text, verdict, summary, abstraction) =
+        tokio::task::spawn_blocking(move || -> ultron_harness::Result<_> {
+            let diff = WorktreeManager::capture_worktree_diff(&diff_root)?;
+            let verdict = evaluate_diff_gate(
+                &diff_root,
+                &graph,
+                &vision,
+                &step_for_gate,
+                &diff,
+                &gate_opts,
+            )?;
+            let summary = summarize_diff_changes(&diff_root, &graph, &diff, true);
+            let abstraction = analyze_diff_abstraction(&diff_root, &graph, &diff, true);
+            Ok((diff, verdict, summary, abstraction))
+        })
+        .await
+        .map_err(|e| WebError::Internal(e.to_string()))??;
 
     let updated = state.store.mark_step_gated(&step.id, &verdict)?;
+    let plain_checks = humanize_gate_verdict(&verdict, &updated);
+    let human_summary = translate_technical_result(
+        &updated,
+        Some(&verdict),
+        &plain_checks,
+        &summary,
+        Some(&abstraction),
+    );
     state.store.record_telemetry(
         &state.repo_id,
         &TelemetryEvent {
@@ -410,6 +435,8 @@ pub async fn gate_step(
         "step": updated,
         "verdict": verdict,
         "diff": diff_text,
+        "plain_checks": plain_checks,
+        "human_summary": human_summary,
     })))
 }
 
